@@ -127,3 +127,14 @@
 /* 响应式表单栅格 */
 .editor-field-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:12px}
 @media(max-width:768px){.editor-field-grid{grid-template-columns:1fr}}
+
+.sync-conflict{max-width:none}
+.sync-conflict p{margin-bottom:6px}
+.sync-comparison{border:1px solid #e8e4dc;border-radius:10px;margin-top:16px;padding:12px}
+.sync-comparison legend{font-size:13px;font-weight:600;padding:0 5px}
+.sync-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.sync-choice{display:flex;gap:8px;align-items:start;border:1px solid #e8e4dc;border-radius:7px;padding:9px;background:#fff;cursor:pointer;font-size:12px}
+.sync-choice input{margin-top:3px}
+.sync-choice:has(input:checked){border-color:#b37d56;background:#faf1e8}
+.sync-value{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:#65584c}
+@media(max-width:640px){.sync-options{grid-template-columns:1fr}}

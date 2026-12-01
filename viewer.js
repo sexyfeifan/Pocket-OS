@@ -31,9 +31,11 @@
   function cards(items) {
     return `<div class="cards">${items.map(t => {
       const st = W.stats(t);
-      const platformIconsHtml = W.platformIcons(t.platforms, 20);
+      const platformsHtml = t.platforms.map(platform =>
+        W.platformIcons([platform], 20) || `<small class="muted">${esc(platform)}</small>`
+      ).join('');
       const formatIconsHtml = W.formatIcons(t.formats, 18);
-      return `<article class="card"><div class="card-top"><span class="badge">${esc(t.category)}</span><div class="card-platforms">${platformIconsHtml || '<small class="muted">未设置平台</small>'}${formatIconsHtml}</div></div>
+      return `<article class="card"><div class="card-top"><span class="badge">${esc(t.category)}</span><div class="card-platforms">${platformsHtml || '<small class="muted">未设置平台</small>'}${formatIconsHtml}</div></div>
       <h2>${esc(t.title)}</h2><p class="help">${esc(W.businessText(t))}</p><div class="badges">${badges(t)}</div><p class="date">${t.publishDate ? `发布 ${esc(t.publishDate)}` : '发布日期未定'}</p>
       <div class="progress"><span style="width:${st.percent}%"></span></div><small>${esc(W.progressText(t))}</small>
       <div>${nodes(t,6)}</div>${t.productionSteps.length > 6 ? `<span class="extra">另有 ${t.productionSteps.length-6} 个节点</span>` : ''}

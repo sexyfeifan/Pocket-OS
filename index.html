@@ -457,6 +457,7 @@
   </div>
 
   <script src="/schedule.js"></script>
+  <script src="/sync-merge.js"></script>
   <script src="/workflow.js"></script>
   <script src="/workbench.js"></script>
   <script src="/editor.js"></script>
@@ -758,38 +759,62 @@
   }
 
   // ── 数据持久化 ──
+  function prepareSyncedTopic(topic, lastModified = appState.lastModified) {
+    if (!topic.category) topic.category = '内容';
+    if (!topic.projectStatus) topic.projectStatus = 'normal';
+    if (!topic.createdAt) topic.createdAt = lastModified || nowISO();
+    if (!topic.updatedAt) topic.updatedAt = lastModified || nowISO();
+    normalizeLoadedTopic(topic);
+    return topic;
+  }
+
   async function loadData() {
+    const formerBases = new Map(_topicBases);
+    let online = false;
     try {
       const res = await fetch('/api/data');
-      if (res.ok) { appState = await res.json(); PocketWorkflow.setClock(appState.serverTime); localStorage.setItem('pocket_os_backup', JSON.stringify(appState)); }
-      else throw new Error('API error');
-    } catch (e) {
-      const cached = localStorage.getItem('pocket_os_backup');
-      if (cached) appState = JSON.parse(cached);
+      if (!res.ok) throw new Error('API error');
+      const latest = await res.json();
+      if (!Array.isArray(latest.topics)) throw new Error('Invalid topics');
+      appState = latest;
+      online = true;
+      PocketWorkflow.setClock(appState.serverTime);
+    } catch {
+      try {
+        const cached = localStorage.getItem('pocket_os_backup');
+        if (cached) appState = JSON.parse(cached);
+      } catch {}
     }
     if (!appState.settings) appState.settings = {};
     if (!appState.settings.stepDefs?.length) appState.settings.stepDefs = JSON.parse(JSON.stringify(DEFAULT_STEP_DEFS));
     if (!Array.isArray(appState.topics)) appState.topics = [];
-    appState.topics.forEach(t => {
-      if (!t.category) t.category = '内容';
-      if (!t.projectStatus) t.projectStatus = 'normal';
-      if (!t.createdAt) t.createdAt = appState.lastModified || nowISO();
-      if (!t.updatedAt) t.updatedAt = appState.lastModified || nowISO();
-      normalizeLoadedTopic(t);
-    });
+    _topicBases.clear();
+    for (const topic of appState.topics) {
+      prepareSyncedTopic(topic);
+      if (online) _topicBases.set(topic.id, PocketSyncMerge.baseSnapshot(topic));
+      else if (formerBases.has(topic.id)) _topicBases.set(topic.id, formerBases.get(topic.id));
+    }
     try {
       const pending = JSON.parse(localStorage.getItem('pocket_os_pending') || '{}');
+      const pendingBases = new Map((pending.bases || []).map(topic => [topic.id, topic]));
       for (const draft of pending.topics || []) {
         const index = appState.topics.findIndex(t => t.id === draft.id);
         const server = appState.topics[index];
-        if (server && server._version !== draft._version) _topicConflicts.set(draft.id, { serverTopic: server, serverVersion: server._version });
-        else if (!server && draft._version) _topicConflicts.set(draft.id, { serverTopic: null, serverVersion: 0 });
-        else markDirty(draft.id);
+        const base = pendingBases.get(draft.id) || formerBases.get(draft.id);
+        const knowsBase = base && topicVersion(base) === topicVersion(draft) && base._syncEpoch === draft._syncEpoch;
         if (index >= 0) appState.topics[index] = draft; else appState.topics.push(draft);
+        _topicConflicts.delete(draft.id);
+        if (knowsBase) _topicBases.set(draft.id, base);
+        else if (!online || topicVersion(server) !== topicVersion(draft) || server?._syncEpoch !== draft._syncEpoch) _topicBases.delete(draft.id);
+        if (online && ((!server && (topicVersion(draft) || knowsBase)) ||
+          (server && (topicVersion(server) !== topicVersion(draft) || server._syncEpoch !== draft._syncEpoch)))) {
+          reconcileRemoteTopic(draft.id, server || null);
+        } else markDirty(draft.id);
       }
       if (pending.settings) { appState.settings = pending.settings; _settingsDirty = true; }
       if (_dirtyTopics.size || _settingsDirty) saveData();
     } catch {}
+    persistLocalDraft();
     renderAll();
     loadSystemInfo();
     initMobile();
@@ -803,23 +828,29 @@
   let savingPromise = null;
   let _savingTopics = new Set();
   let _topicConflicts = new Map();
+  const _topicBases = new Map();
+  const _deletingTopics = new Set();
+  let _topicCommits = 0;
+
+  const topicVersion = topic => topic?._version || 0;
 
   function markDirty(topicId) { _dirtyTopics.add(topicId); updateSaveStatus(); }
   function markSettingsDirty() { _settingsDirty = true; }
 
   function updateSaveStatus() {
     const pending = _dirtyTopics.size || _settingsDirty;
-    const status = _topicConflicts.size ? '同步冲突：请选择版本' : _savingTopics.size || savingPromise ? '保存中…' : pending ? '等待保存，可点击重试' : '已保存';
+    const status = _topicConflicts.size ? '有同步冲突待处理' : _savingTopics.size || savingPromise ? '保存中…' : pending ? '等待保存，可点击重试' : '已保存';
     document.querySelectorAll('[data-save-status]').forEach(el => { el.textContent = status; });
   }
   function persistLocalDraft() {
     try {
-      localStorage.setItem('pocket_os_backup', JSON.stringify(appState));
       const ids = new Set([..._dirtyTopics, ..._savingTopics, ..._topicConflicts.keys()]);
       localStorage.setItem('pocket_os_pending', JSON.stringify({
         topics: appState.topics.filter(t => ids.has(t.id)),
+        bases: [...ids].map(id => _topicBases.get(id)).filter(Boolean),
         settings: _settingsDirty ? appState.settings : null
       }));
+      localStorage.setItem('pocket_os_backup', JSON.stringify(appState));
     } catch {}
   }
   function saveData(dirtyTopicId) {
@@ -851,24 +882,38 @@
     }
     const dirtyIds = [..._dirtyTopics];
     for (const id of dirtyIds) {
+      if (_deletingTopics.has(id)) continue;
       const topic = appState.topics.find(t => t.id === id);
       _dirtyTopics.delete(id);
       if (!topic || _topicConflicts.has(id)) continue;
       _savingTopics.add(id); updateSaveStatus();
       try {
+        const sent = JSON.parse(JSON.stringify(topic));
         const res = await fetch('/api/topic/' + id, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(topic)
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sent)
         });
         if (res.status === 409) {
           const data = await res.json();
-          _topicConflicts.set(id, { serverTopic: data.serverTopic, serverVersion: data.serverVersion });
-          showToast('“' + topic.title + '”有其他设备的修改，请选择保留的版本', 'warn', 7000);
-          if (currentView === 'edit' && selectedTopicId === id) renderEditPage();
+          if (!('serverTopic' in data)) throw new Error('Missing conflict snapshot');
+          const remote = data.serverTopic ? prepareSyncedTopic(data.serverTopic) : null;
+          reconcileRemoteTopic(id, remote);
+          renderAll();
         } else if (res.ok) {
           const data = await res.json();
-          topic._version = data._version;
-          if (Array.isArray(data.scheduleHistory)) topic.scheduleHistory = data.scheduleHistory;
-          if (!_dirtyTopics.has(id) && 'scheduleConfirmed' in data) topic.scheduleConfirmed = !!data.scheduleConfirmed;
+          const saved = prepareSyncedTopic(data.topic || { ...sent, ...Object.fromEntries(
+            ['_version', 'updatedAt', 'scheduleHistory', 'scheduleConfirmed'].filter(key => key in data).map(key => [key, data[key]])
+          ) });
+          _topicBases.set(id, PocketSyncMerge.baseSnapshot(saved));
+          _topicCommits++;
+          // New edits during the request stay in the draft and use the actual
+          // committed snapshot as their base on the next save.
+          for (const key of ['_version', '_syncEpoch', 'scheduleHistory', 'feishuBinding', 'integrationHistory', 'integrationReceipts']) {
+            if (key in saved) topic[key] = saved[key]; else delete topic[key];
+          }
+          if (!_dirtyTopics.has(id)) {
+            if ('scheduleConfirmed' in saved) topic.scheduleConfirmed = saved.scheduleConfirmed; else delete topic.scheduleConfirmed;
+            topic.updatedAt = saved.updatedAt;
+          }
           if (currentView === 'edit' && selectedTopicId === id) {
             const historyPanel = document.getElementById('history-container');
             if (historyPanel && !historyPanel.contains(document.activeElement)) {
@@ -880,107 +925,150 @@
             }
             refreshWorkflowStatus(topic);
           }
-          if (!_dirtyTopics.has(id) && data.updatedAt) topic.updatedAt = data.updatedAt;
         } else { _dirtyTopics.add(id); }
       } catch { _dirtyTopics.add(id); }
       finally { _savingTopics.delete(id); }
     }
   }
 
-  function resolveConflictUseServer(topicId) {
-    const conflict = _topicConflicts.get(topicId);
-    if (!conflict) return;
+  function applySyncedTopic(topicId, topic, server, batch = false) {
     const idx = appState.topics.findIndex(t => t.id === topicId);
-    if (idx >= 0) {
-      if (conflict.serverTopic) appState.topics[idx] = conflict.serverTopic;
-      else appState.topics.splice(idx, 1);
-    }
+    if (topic && idx >= 0) appState.topics[idx] = topic;
+    else if (topic) appState.topics.push(topic);
+    else if (idx >= 0) appState.topics.splice(idx, 1);
+    if (server) _topicBases.set(topicId, PocketSyncMerge.baseSnapshot(server));
+    else _topicBases.delete(topicId);
     scheduleHistory.delete(topicId);
     _topicConflicts.delete(topicId);
     _dirtyTopics.delete(topicId);
-    persistLocalDraft();
-    try { localStorage.setItem('pocket_os_backup', JSON.stringify(appState)); } catch {}
+    if (topic && !PocketSyncMerge.sameTopicContent(topic, server)) {
+      markDirty(topicId);
+      if (!batch) saveData();
+    } else if (!batch) {
+      persistLocalDraft();
+      updateSaveStatus();
+    }
+  }
+
+  function topicMergePlan(topic, conflict, choices) {
+    if (conflict.forceReview) return { reason: conflict.forceReview, conflicts: [] };
+    try {
+      return PocketSyncMerge.mergeTopic(_topicBases.get(topic.id), topic, conflict.serverTopic, choices);
+    } catch {
+      return { reason: 'unknown-fields', conflicts: [] };
+    }
+  }
+
+  function reconcileRemoteTopic(topicId, serverTopic, { forceReview = '', batch = false } = {}) {
+    const topic = appState.topics.find(t => t.id === topicId);
+    if (!topic) return;
+    const existing = _topicConflicts.get(topicId);
+    if (serverTopic && existing?.serverTopic?._syncEpoch === serverTopic._syncEpoch &&
+        topicVersion(existing?.serverTopic) > topicVersion(serverTopic)) return;
+    const conflict = { serverTopic, forceReview: forceReview || existing?.forceReview };
+    const plan = topicMergePlan(topic, conflict);
+    if (plan.topic) {
+      applySyncedTopic(topicId, plan.topic, serverTopic, batch);
+      showToast('已合并两台设备的独立修改', 'success');
+    } else {
+      _topicConflicts.set(topicId, conflict);
+      _dirtyTopics.delete(topicId);
+      if (!batch) {
+        persistLocalDraft();
+        updateSaveStatus();
+      }
+      if (!existing) showToast('「' + topic.title + '」有同步冲突，请在项目详情处理', 'warn', 7000);
+    }
+  }
+
+  function resolveConflictUseServer(topicId) {
+    const conflict = _topicConflicts.get(topicId);
+    if (!conflict || !confirm('确定放弃这个项目的本机草稿？')) return;
+    applySyncedTopic(topicId, conflict.serverTopic, conflict.serverTopic);
     renderAll();
     showToast('已采用服务器版本', 'success');
   }
 
-  function resolveConflictOverwrite(topicId) {
+  function resolveConflictCopy(topicId) {
     const conflict = _topicConflicts.get(topicId);
-    const topic = appState.topics.find(t => t.id === topicId);
-    if (!conflict || !topic) return;
-    if (!confirm('确定用当前页面的内容覆盖服务器版本？此操作会丢弃另一台设备对该选题的修改。')) return;
-    topic._version = conflict.serverVersion;
-    _topicConflicts.delete(topicId);
-    markDirty(topicId);
+    const local = appState.topics.find(t => t.id === topicId);
+    if (!conflict || !local) return;
+    const copy = structuredClone(local);
+    for (const key of ['_syncEpoch', 'scheduleHistory', 'feishuBinding', 'integrationHistory',
+      'integrationReceipts', 'canboxImport', 'canboxLink']) delete copy[key];
+    copy.id = genId();
+    copy._version = 0;
+    copy.title = String(copy.title || '项目').slice(0, 192) + '（本机副本）';
+    copy.createdAt = copy.updatedAt = nowISO();
+    appState.topics.push(copy);
+    markDirty(copy.id);
+    applySyncedTopic(topicId, conflict.serverTopic, conflict.serverTopic);
     saveData();
-    renderAll();
+    selectTopic(copy.id);
   }
 
   // ── SSE 实时同步 ──
   let _sseSource = null;
+  let _sseRefreshQueue = Promise.resolve();
+
+  function refreshSyncedTopics(source, { id, restore = false } = {}) {
+    _sseRefreshQueue = _sseRefreshQueue.then(async () => {
+      let latest, commitsAtRead;
+      do {
+        if (savingPromise) await savingPromise;
+        if (_sseSource !== source) return;
+        commitsAtRead = _topicCommits;
+        const res = await fetch('/api/data');
+        if (!res.ok) return;
+        latest = await res.json();
+        if (!Array.isArray(latest.topics) || _sseSource !== source) return;
+      } while (savingPromise || commitsAtRead !== _topicCommits);
+      const remote = new Map(latest.topics.map(topic => [topic.id, topic]));
+      const localById = new Map(appState.topics.map(topic => [topic.id, topic]));
+      const ids = id ? [id] : new Set([...localById.keys(), ...remote.keys()]);
+      let changed = false;
+      for (const topicId of ids) {
+        if (_deletingTopics.has(topicId)) continue;
+        const local = localById.get(topicId);
+        const server = remote.has(topicId) ? prepareSyncedTopic(remote.get(topicId), latest.lastModified) : null;
+        const observed = _topicConflicts.get(topicId)?.serverTopic || local;
+        if (server && observed && server._syncEpoch === observed._syncEpoch && topicVersion(server) <= topicVersion(observed)) continue;
+        const hasLocalWork = _dirtyTopics.has(topicId) || _topicConflicts.has(topicId);
+        if (hasLocalWork) {
+          if (!server && !restore && !topicVersion(local) && !_topicBases.has(topicId)) continue;
+          reconcileRemoteTopic(topicId, server, { forceReview: restore && server ? 'restore' : '', batch: true });
+        } else applySyncedTopic(topicId, server, server, true);
+        changed = true;
+      }
+      if (restore && latest.settings && !_settingsDirty) { appState.settings = latest.settings; changed = true; }
+      if (changed) {
+        if (_dirtyTopics.size || _settingsDirty) saveData();
+        else { persistLocalDraft(); updateSaveStatus(); }
+        renderAll();
+      }
+    }).catch(() => {});
+    return _sseRefreshQueue;
+  }
+
   function connectSSE() {
     if (_sseSource) { _sseSource.close(); _sseSource = null; }
     try {
       _sseSource = new EventSource('/api/events');
+      const source = _sseSource;
       _sseSource.onopen = () => { _sseRetryCount = 0; };
-      _sseSource.addEventListener('topic-update', (e) => {
-        const data = JSON.parse(e.data);
-        if (_savingTopics.has(data.id)) return;
-        // 拉取该选题最新数据
-        fetch(`/api/data`).then(r => r.json()).then(latest => {
-          const serverTopic = latest.topics?.find(t => t.id === data.id);
-          if (serverTopic) {
-            const idx = appState.topics.findIndex(t => t.id === data.id);
-            const hasLocalWork = _dirtyTopics.has(data.id) || _savingTopics.has(data.id) || _topicConflicts.has(data.id);
-            if (_savingTopics.has(data.id)) return;
-            if (idx >= 0 && serverTopic._version <= (appState.topics[idx]._version || 0)) return;
-            if (idx >= 0 && hasLocalWork && serverTopic._version > (appState.topics[idx]._version || 0)) {
-              _topicConflicts.set(data.id, { serverTopic, serverVersion: serverTopic._version });
-              showToast(`「${appState.topics[idx].title}」已在其他设备更新`, 'warn', 7000);
-            } else if (idx >= 0) { Object.assign(appState.topics[idx], serverTopic); }
-            else { appState.topics.push(serverTopic); }
-            if (!hasLocalWork) scheduleHistory.delete(data.id);
-            renderAll();
-          }
-        }).catch(() => {});
-      });
-      _sseSource.addEventListener('topic-delete', (e) => {
-        const data = JSON.parse(e.data);
-        if (_dirtyTopics.has(data.id) || _savingTopics.has(data.id) || _topicConflicts.has(data.id)) {
-          _topicConflicts.set(data.id, { serverTopic: null, serverVersion: 0 });
-          _dirtyTopics.delete(data.id); persistLocalDraft(); renderAll(); return;
-        }
-        appState.topics = appState.topics.filter(t => t.id !== data.id);
-        scheduleHistory.delete(data.id);
-        if (selectedTopicId === data.id) { selectedTopicId = appState.topics[0]?.id || null; if (currentView === 'edit') switchView('calendar'); }
-        renderAll();
-      });
+      _sseSource.addEventListener('connected', () => refreshSyncedTopics(source));
+      for (const event of ['topic-update', 'topic-delete']) {
+        _sseSource.addEventListener(event, e => refreshSyncedTopics(source, { id: JSON.parse(e.data).id }));
+      }
       _sseSource.addEventListener('settings-update', () => {
         fetch('/api/data').then(r => r.json()).then(latest => {
           if (latest.settings && !_settingsDirty) { appState.settings = latest.settings; updateSaveStatus(); }
         }).catch(() => {});
       });
-      _sseSource.addEventListener('full-sync', () => {
-        // 恢复也不能悄悄覆盖本地尚未保存的项目。
-        fetch('/api/data').then(r => r.json()).then(latest => {
-          if (latest.topics) {
-            for (const local of appState.topics) {
-              const server = latest.topics.find(t => t.id === local.id);
-              if (_dirtyTopics.has(local.id) || _savingTopics.has(local.id) || _topicConflicts.has(local.id)) {
-                _topicConflicts.set(local.id, { serverTopic: server || null, serverVersion: server?._version || 0 });
-                latest.topics = latest.topics.filter(t => t.id !== local.id);
-                latest.topics.push(local);
-              } else scheduleHistory.delete(local.id);
-            }
-            appState.topics = latest.topics;
-          }
-          if (latest.settings && !_settingsDirty) appState.settings = latest.settings;
-          persistLocalDraft();
-          renderAll();
-        }).catch(() => {});
-      });
+      _sseSource.addEventListener('full-sync', () => refreshSyncedTopics(source, { restore: true }));
       _sseSource.onerror = () => {
-        _sseSource.close(); _sseSource = null;
+        if (_sseSource !== source) return;
+        source.close(); _sseSource = null;
         const delay = Math.min(30000, 3000 * Math.pow(2, _sseRetryCount));
         _sseRetryCount++;
         setTimeout(connectSSE, delay);
@@ -1007,13 +1095,21 @@
         if (!confirm(`将用备份中的 ${d.topics.length} 个选题完整替换服务器现有数据，继续？`)) return;
         if (!d.settings) d.settings = {};
         if (!d.settings.stepDefs) d.settings.stepDefs = JSON.parse(JSON.stringify(DEFAULT_STEP_DEFS));
-        await flushSave(); clearTimeout(saveTimer);
+        await flushSave();
+        if (_dirtyTopics.size || _savingTopics.size || _settingsDirty || _topicConflicts.size) {
+          throw new Error('请先保存本机修改并处理同步冲突，再恢复备份');
+        }
+        clearTimeout(saveTimer);
         const res = await fetch('/api/data', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) });
         const result = await res.json();
         if (!res.ok) throw new Error(result.error || '服务器拒绝导入');
+        _topicCommits++;
         const latest = await fetch('/api/data').then(r => r.json());
         appState = latest;
-        _dirtyTopics.clear(); _settingsDirty = false; _topicConflicts.clear(); scheduleHistory.clear(); persistLocalDraft();
+        _dirtyTopics.clear(); _settingsDirty = false; _topicConflicts.clear(); scheduleHistory.clear();
+        _topicBases.clear();
+        for (const topic of appState.topics) _topicBases.set(topic.id, PocketSyncMerge.baseSnapshot(prepareSyncedTopic(topic)));
+        persistLocalDraft();
         try { localStorage.setItem('pocket_os_backup', JSON.stringify(appState)); } catch {}
         logAction('data.import', null, { topics: appState.topics.length, file: file.name });
         renderAll();
@@ -1049,25 +1145,41 @@
 
   async function deleteTopic(id) {
     const t = appState.topics.find(t => t.id === id);
-    if (!t) return;
+    if (!t || _deletingTopics.has(id)) return;
+    if (_topicConflicts.has(id)) { showToast('请先处理本机草稿与服务器的冲突', 'warn'); return; }
     if (!confirm(`确定删除「${t.title}」？\n\n此操作不可恢复，所有工序、备注、通告信息将被永久删除。`)) return;
-    _dirtyTopics.delete(id);
-    if (savingPromise) await savingPromise;
-    _dirtyTopics.delete(id);
-    logAction('topic.delete', id, { title: t?.title });
+    _deletingTopics.add(id);
     try {
-      const res = await fetch(`/api/topic/${id}`, { method: 'DELETE' });
+      if (savingPromise) await savingPromise;
+      if (_topicConflicts.has(id) || appState.topics.find(topic => topic.id === id) !== t) {
+        showToast('项目已更新，请重新核对后再删除', 'warn');
+        return;
+      }
+      const revision = topicVersion(t) + ':' + (t._syncEpoch || '');
+      const res = await fetch(`/api/topic/${id}`, { method: 'DELETE', headers: { 'X-Pocket-Topic-Revision': revision } });
+      if (res.status === 409) {
+        const data = await res.json();
+        if (!('serverTopic' in data)) throw new Error('删除冲突响应缺少项目');
+        const server = data.serverTopic ? prepareSyncedTopic(data.serverTopic) : null;
+        if (_dirtyTopics.has(id)) reconcileRemoteTopic(id, server);
+        else applySyncedTopic(id, server, server);
+        renderAll();
+        showToast('项目已在其他设备变化，请重新核对后再删除', 'warn');
+        return;
+      }
       if (!res.ok) throw new Error('删除失败');
+      _topicCommits++;
+      logAction('topic.delete', id, { title: t.title });
+      applySyncedTopic(id, null, null);
+      if (selectedTopicId === id) selectedTopicId = appState.topics[0]?.id || null;
+      if (currentView === 'edit') switchView('calendar');
+      else renderAll();
+      showToast('已删除', 'success');
     } catch (e) {
       showToast('删除失败: ' + e.message, 'error');
-      return;
+    } finally {
+      _deletingTopics.delete(id);
     }
-    appState.topics = appState.topics.filter(t => t.id !== id);
-    _dirtyTopics.delete(id); _topicConflicts.delete(id); scheduleHistory.delete(id); persistLocalDraft();
-    if (selectedTopicId === id) selectedTopicId = appState.topics.length ? appState.topics[0].id : null;
-    if (currentView === 'edit') switchView('calendar');
-    else renderAll();
-    showToast('已删除', 'success');
   }
 
   function selectTopic(id) {
@@ -2170,6 +2282,7 @@
   let projectCalYear = new Date().getFullYear();
   let noteEditTopicId = null;
   let noteEditDate = null;
+  let noteEditOriginal;
 
   function renderProjectCalendar() {
     const topic = appState.topics.find(t => t.id === selectedTopicId);
@@ -2276,6 +2389,7 @@
     const topic = appState.topics.find(t => t.id === topicId);
     if (!topic) return;
     if (!topic.notes) topic.notes = {};
+    noteEditOriginal = topic.notes[dateStr];
     const note = topic.notes[dateStr] || '';
 
     document.getElementById('note-modal-title').textContent = dateStr;
@@ -2288,10 +2402,16 @@
     document.getElementById('note-modal').classList.add('hidden');
     noteEditTopicId = null;
     noteEditDate = null;
+    noteEditOriginal = undefined;
+  }
+  function reviewNoteBeforeSaving(topic) {
+    if (noteEditOriginal === topic.notes?.[noteEditDate]) return true;
+    showToast('这一天的备注已更新，请保留输入内容后重新打开备注核对', 'warn');
+    return false;
   }
   function saveNote() {
     const topic = appState.topics.find(t => t.id === noteEditTopicId);
-    if (!topic || !noteEditDate) return;
+    if (!topic || !noteEditDate || !reviewNoteBeforeSaving(topic)) return;
     const topicId = noteEditTopicId;
     const date = noteEditDate;
     const text = document.getElementById('note-text').value.trim();
@@ -2305,7 +2425,7 @@
   }
   function deleteNote() {
     const topic = appState.topics.find(t => t.id === noteEditTopicId);
-    if (!topic || !noteEditDate) return;
+    if (!topic || !noteEditDate || !reviewNoteBeforeSaving(topic)) return;
     const topicId = noteEditTopicId;
     const date = noteEditDate;
     if (!topic.notes) topic.notes = {};

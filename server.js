@@ -80,7 +80,7 @@ app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.ht
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get(['/view','/canbox'], (req, res) => res.sendFile(path.join(__dirname, 'view.html')));
 app.get('/view.webmanifest', (req, res) => res.json({ name:'Pocket OS 只读看板', short_name:'排期看板', start_url:'/view', scope:'/view', display:'standalone', theme_color:'#FAF7F2', background_color:'#FAF7F2', icons:[{src:'/icon-192.png',sizes:'192x192',type:'image/png'},{src:'/icon-512.png',sizes:'512x512',type:'image/png'}] }));
-for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js'])
+for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js','sync-merge.js'])
   app.get('/' + file, (req, res) => res.sendFile(path.join(__dirname, file)));
 app.get('/manifest.json', (req, res) => res.sendFile(path.join(__dirname, 'manifest.json')));
 app.get('/icon-192.png', (req, res) => res.sendFile(path.join(__dirname, 'icon-192.png')));
@@ -231,6 +231,8 @@ function withMutationLock(task) {
 // Both human edits and confirmed imports share the same commit/version/history path.
 async function persistTopic(existing, topic) {
   const saved = { ...topic, _version: (existing?._version || 0) + 1, updatedAt: new Date().toISOString() };
+  if (existing?._syncEpoch) saved._syncEpoch = existing._syncEpoch;
+  else delete saved._syncEpoch;
   saved.scheduleHistory = (Array.isArray(existing?.scheduleHistory) ? existing.scheduleHistory : []).slice(-30);
   const before = Workflow.snapshot(existing || {}), after = Workflow.snapshot(saved);
   const changes = Workflow.diff(before, after);
@@ -284,7 +286,7 @@ app.post('/api/topic/:id', async (req, res) => {
       if (fsSync.existsSync(topicFile)) {
         existing = JSON.parse(await fs.readFile(topicFile, 'utf-8'));
         const serverVersion = existing._version || 0;
-        if (serverVersion !== clientVersion) {
+        if (serverVersion !== clientVersion || existing._syncEpoch !== topic._syncEpoch) {
           return { conflict: true, existing, serverVersion };
         }
       } else if (clientVersion !== 0) {
@@ -312,7 +314,8 @@ app.post('/api/topic/:id', async (req, res) => {
     // 广播变更
     broadcastSSE('topic-update', { id: saved.id, _version: saved._version, updatedAt: saved.updatedAt, title: saved.title });
 
-    res.json({ success: true, _version: saved._version, updatedAt: saved.updatedAt, scheduleHistory: saved.scheduleHistory, scheduleConfirmed: saved.scheduleConfirmed });
+    res.json({ success: true, _version: saved._version, updatedAt: saved.updatedAt, scheduleHistory: saved.scheduleHistory,
+      scheduleConfirmed: saved.scheduleConfirmed, topic: saved });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, error: err.message });
   }
@@ -323,9 +326,19 @@ app.delete('/api/topic/:id', async (req, res) => {
   if (!isValidTopicId(req.params.id)) return res.status(400).json({ success: false, error: 'invalid topic id' });
   try {
     const topicFile = path.join(TOPICS_DIR, `${req.params.id}.json`);
-    await withMutationLock(async () => {
+    const result = await withMutationLock(async () => {
+      const revision = req.get('X-Pocket-Topic-Revision');
+      if (revision) {
+        let current = null;
+        try { current = JSON.parse(await fs.readFile(topicFile, 'utf8')); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+        const activeRevision = (current?._version || 0) + ':' + (current?._syncEpoch || '');
+        if (revision !== activeRevision) return { conflict: true, current };
+      }
       if (fsSync.existsSync(topicFile)) await fs.unlink(topicFile);
+      return { conflict: false };
     });
+    if (result.conflict) return res.status(409).json({ error: '项目已在其他设备变化，请重新核对后再删除', serverTopic: result.current });
     broadcastSSE('topic-delete', { id: req.params.id });
     res.json({ success: true });
   } catch (err) {
@@ -373,13 +386,14 @@ app.post('/api/data', async (req, res) => {
     };
 
     await withMutationLock(async () => {
+      const syncEpoch = crypto.randomUUID();
       const stageDir = path.join(DATA_DIR, `.topics-import-${crypto.randomUUID()}`);
       const backupDir = path.join(DATA_DIR, `.topics-backup-${crypto.randomUUID()}`);
       await fs.mkdir(stageDir, { recursive: true });
       try {
         for (const topic of payload.topics) {
           // 恢复后使用新的版本纪元，确保仍打开旧页面的设备无法覆盖刚恢复的数据。
-          const saved = { ...topic, _version: Math.max(Date.now(), (Number(topic._version) || 0) + 1), updatedAt: lastModified };
+          const saved = { ...topic, _version: Math.max(Date.now(), (Number(topic._version) || 0) + 1), _syncEpoch: syncEpoch, updatedAt: lastModified };
           await fs.writeFile(path.join(stageDir, `${topic.id}.json`), JSON.stringify(saved, null, 2));
         }
         await fs.rename(TOPICS_DIR, backupDir);

@@ -8,7 +8,7 @@ ENV APP_VERSION=${VERSION}
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY server.js schedule.js workflow.js timeline.js workbench.js workbench.css editor.js view.html viewer.js viewer.css index.html canbox.html manifest.json html2canvas.min.js ./
+COPY server.js schedule.js sync-merge.js workflow.js timeline.js workbench.js workbench.css editor.js view.html viewer.js viewer.css index.html canbox.html manifest.json html2canvas.min.js ./
 COPY calendar-export.js calendar-download.js ./
 COPY import-model.js imports-server.js import-openapi.json imports.js imports.css ./
 COPY icon-192.png icon-512.png apple-touch-icon.png favicon.ico ./

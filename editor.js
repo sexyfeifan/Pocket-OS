@@ -48,13 +48,98 @@ function editorStepHtml(t,s,index) {
       ${s.key==='shoot'?`<label class="date-label">新增拍摄段<input type="date" id="new-segment-${index}" data-draft aria-label="新增拍摄段日期" class="date-input"></label><button class="editor-button" onclick="addShootSegment('${t.id}',${index})">添加拍摄段</button>`:''}
     </div></details></div></div>`;
 }
+
+function topicConflictHtml(topic, conflict) {
+  const plan = topicMergePlan(topic, conflict);
+  if (!plan.reason) {
+    return `<div class="node-exception sync-conflict"><p>${plan.conflicts.length ? '两台设备修改了相同的内容，请逐项选择。' : '可以合并当前两份修改。'}</p>
+      <button class="editor-button" onclick="openTopicConflictReview('${topic.id}')">对比并合并</button></div>`;
+  }
+  const message = !conflict.serverTopic ? '这个项目已在另一台设备删除。本机草稿可另存为新项目。'
+    : '两份数据缺少可核对的共同版本。本机草稿可另存为新项目。';
+  return `<div class="node-exception sync-conflict"><p>${message}</p><div class="workflow-fields">
+    <button class="editor-button" onclick="resolveConflictCopy('${topic.id}')">本机草稿另存为新项目</button>
+    <button class="editor-button" onclick="resolveConflictUseServer('${topic.id}')">放弃本机草稿</button></div></div>`;
+}
+
+function describeSyncStep(step) {
+  if (!step) return '未保留节点';
+  let dates;
+  try { dates = PocketWorkflow.rangeText(PocketSchedule.ranges({ ...step, skipped: false })); }
+  catch { dates = '日期格式需核对'; }
+  const exception = step.exception;
+  return [
+    step.name || step.key, dates,
+    step.skipped ? '不适用' : step.done ? '人工确认完成' : '未人工确认',
+    exception ? [PocketWorkflow.stateLabels[exception.kind] || exception.kind, exception.reason].filter(Boolean).join(' · ') : '',
+    step.color
+  ].filter(Boolean).join(' · ');
+}
+
+function describeSyncValue(kind, value) {
+  if (value === undefined || value === null || value === '') return '未填写';
+  if (kind === 'step') return describeSyncStep(value);
+  if (kind === 'publish') return describeSyncStep(value.step) + '\n项目发布日期 ' + (value.publishDate || '未填写');
+  if (kind === 'schedule') {
+    const steps = Array.isArray(value.productionSteps) ? value.productionSteps.map(describeSyncStep) : ['节点格式需核对'];
+    return [...steps, '项目发布日期 ' + (value.publishDate || '未填写')].join('\n');
+  }
+  if (Array.isArray(value)) {
+    if (!value.length) return '未填写';
+    return value.map(item => typeof item === 'string' ? item : item?.text
+      ? (item.done ? '✓ ' : '○ ') + item.text : JSON.stringify(item)).join('\n');
+  }
+  return typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
+}
+
+let topicConflictReview = null;
+function openTopicConflictReview(id) {
+  const topic = appState.topics.find(item => item.id === id), conflict = _topicConflicts.get(id);
+  if (!topic || !conflict) return;
+  const plan = topicMergePlan(topic, conflict);
+  if (plan.reason) { renderAll(); return; }
+  topicConflictReview = { id, conflict, local: structuredClone(topic), rows: plan.conflicts };
+  const dialog = workflowDialog('topic-conflict-review');
+  const renderChoice = (index, side, label, kind, value) => `<label class="sync-choice">
+    <input type="radio" name="sync-${index}" data-sync-index="${index}" value="${side}" required>
+    <span><strong>${label}</strong><span class="sync-value">${escapeHtml(describeSyncValue(kind, value))}</span></span></label>`;
+  dialog.innerHTML = `<form onsubmit="event.preventDefault();applyTopicConflictReview()">
+    <h2>对比同步冲突</h2><p class="workflow-help">${escapeHtml(topic.title)} · 独立修改会一起保留。</p>
+    ${plan.conflicts.map((row, index) => `<fieldset class="sync-comparison"><legend>${escapeHtml(row.label)}</legend>
+      <div class="sync-options">${renderChoice(index, 'local', '本机草稿', row.kind, row.local)}
+      ${renderChoice(index, 'server', '服务器版本', row.kind, row.server)}</div></fieldset>`).join('')}
+    <div class="review-actions"><button type="button" class="editor-button" onclick="document.getElementById('topic-conflict-review').close()">稍后处理</button>
+    <button class="editor-button primary-action" type="submit">应用选择并保存</button></div></form>`;
+  if (!dialog.open) dialog.showModal();
+}
+
+function applyTopicConflictReview() {
+  const review = topicConflictReview, dialog = document.getElementById('topic-conflict-review');
+  if (!review) return;
+  const topic = appState.topics.find(item => item.id === review.id), conflict = _topicConflicts.get(review.id);
+  if (!topic || conflict !== review.conflict || !PocketSyncMerge.same(topic, review.local)) {
+    dialog.close();
+    topicConflictReview = null;
+    showToast('项目在对比期间已更新，请重新打开对比', 'warn');
+    return;
+  }
+  const choices = Object.fromEntries([...dialog.querySelectorAll('[data-sync-index]:checked')].map(input =>
+    [review.rows[Number(input.dataset.syncIndex)].id, input.value]));
+  const plan = topicMergePlan(topic, conflict, choices);
+  if (!plan.topic) { showToast('请为每一项冲突选择要保留的内容', 'warn'); return; }
+  applySyncedTopic(topic.id, plan.topic, conflict.serverTopic);
+  dialog.close();
+  topicConflictReview = null;
+  renderAll();
+}
+
 function projectEditorHtml(t) {
   const W=PocketWorkflow,cb=t.canboxImport,tasks=t.preparationTasks||[],conflict=_topicConflicts.get(t.id);
   const platforms = Array.isArray(t.platforms) ? t.platforms.filter(value => typeof value === 'string') : [];
   const platformOptions = [...new Set([...PLATFORMS, ...platforms])];
   return `<article id="card-${t.id}" class="project-editor topic-card">
   <div class="editor-top"><span>项目 · 直接编辑</span><button data-save-status onclick="flushSave()" aria-live="polite">已保存</button></div>
-  ${conflict?`<div class="node-exception"><p>其他设备已修改或删除这个项目，请先解决同步冲突。</p><button onclick="resolveConflictUseServer('${t.id}')">采用服务器版本</button><button onclick="resolveConflictOverwrite('${t.id}')">保留当前版本</button></div>`:''}
+  ${conflict ? topicConflictHtml(t, conflict) : ''}
   <label class="editor-field">项目名称<input id="topic-title" aria-label="项目名称" value="${escapeHtml(t.title)}" oninput="commitTitle('${t.id}',this.value)" onblur="if(!this.value.trim())this.value='新选题'" class="project-title"></label>
   <div class="editor-outlook" id="editor-outlook">${escapeHtml(W.outlookText(t))}</div>
 

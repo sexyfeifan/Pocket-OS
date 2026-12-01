@@ -87,6 +87,20 @@ test('新建由人确认名称，两个并发确认只创建一次，日期与�
   const viewer=await(await call('/api/view/data',{role:'viewer'})).text();
   assert(viewer.includes('DEMO-001'));assert(!viewer.includes('feishuBinding'));assert(!viewer.includes('integrationHistory'));
 });
+test('导入的自定义发布平台和合作渠道可分别保存，经回读及只读投影保留', async () => {
+  const item = await submit('custom-channels', payload => {
+    payload.fields.platforms = ['团队官网'];
+    payload.fields.cooperationPlatforms = ['合作方自有渠道'];
+  });
+  const result = await apply(item, await preview(item));
+  const t = await topic(result.topicId);
+  assert.deepEqual(t.platforms, ['团队官网']);
+  assert.deepEqual(t.cooperationPlatforms, ['合作方自有渠道']);
+  await json(await call('/api/topic/' + t.id, {method:'POST', body:{...t, platforms:[...t.platforms, '抖音']}}));
+  const view = (await json(await call('/api/view/data', {role:'viewer'}))).topics.find(topic => topic.id === t.id);
+  assert.deepEqual(view.platforms, ['团队官网', '抖音']);
+  assert.deepEqual(view.cooperationPlatforms, ['合作方自有渠道']);
+});
 test('绑定已有项目只改勾选项，保留备注、Canbox、人工完成、暂停和其他日期',async()=>{
   const local={id:'existing',title:'保留本地名',_version:0,projectCode:'LOCAL',notes:{'2026-01-08':'备注'},canboxImport:{marker:'保留'},
     publishDate:'2026-03-01',productionSteps:[{key:'acopy',name:'自定义剪辑名',startDate:'2026-02-01',endDate:'2026-02-03',done:true,exception:{kind:'waiting',reason:'原异常'}},

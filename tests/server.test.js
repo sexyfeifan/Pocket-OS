@@ -20,7 +20,7 @@ async function freePort() {
 }
 
 async function waitForServer() {
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 120; i++) {
     try {
       const res = await fetch(`${baseUrl}/api/system`);
       if (res.ok) return;
@@ -62,12 +62,30 @@ test('完整恢复会删除备份中不存在的旧选题', async () => {
     ]
   };
   assert.equal((await json('/api/data', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(first) })).res.status, 200);
+  const beforeRestore = (await json('/api/data')).body.topics;
+  assert.equal(typeof beforeRestore[0]._syncEpoch, 'string');
+  assert.equal(beforeRestore[0]._syncEpoch, beforeRestore[1]._syncEpoch);
 
   const second = { settings: {}, topics: [{ id: 'keep', title: 'Keep updated', productionSteps: [] }] };
   assert.equal((await json('/api/data', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(second) })).res.status, 200);
 
   const latest = await json('/api/data');
   assert.deepEqual(latest.body.topics.map(topic => topic.id), ['keep']);
+  const restored = latest.body.topics[0];
+  assert.notEqual(restored._syncEpoch, beforeRestore[0]._syncEpoch);
+  const staleEpoch = await json('/api/topic/keep', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({...restored, _syncEpoch: beforeRestore[0]._syncEpoch, title: 'not saved'})
+  });
+  assert.equal(staleEpoch.res.status, 409);
+  assert.equal(staleEpoch.body.serverTopic.title, restored.title);
+  const saved = await json('/api/topic/keep', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({...restored, title: 'kept'})
+  });
+  assert.equal(saved.res.status, 200);
+  assert.equal(saved.body.topic._syncEpoch, restored._syncEpoch);
+  assert.equal(saved.body.topic.title, 'kept');
 });
 
 test('全量导入拒绝目录穿越和重复 ID', async () => {
@@ -110,6 +128,23 @@ test('单选题保存要求 URL 与正文 ID 一致', async () => {
     body: JSON.stringify({ id: 'body_id', title: 'bad', _version: 0 })
   });
   assert.equal(result.res.status, 400);
+});
+
+test('编辑器删除使用当前版本条件，服务器项目更新后不会删掉另一设备的修改', async () => {
+  const url = '/api/topic/delete_conflict';
+  const post = body => json(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  });
+  const remove = revision => json(url, {
+    method: 'DELETE', headers: { 'X-Pocket-Topic-Revision': revision + ':' }
+  });
+  const created = await post({ id: 'delete_conflict', title: 'initial', productionSteps: [] });
+  const updated = await post({ ...created.body.topic, title: 'latest' });
+  const rejected = await remove(created.body.topic._version);
+  assert.equal(rejected.res.status, 409);
+  assert.equal(rejected.body.serverTopic.title, 'latest');
+  assert.equal((await remove(updated.body.topic._version)).res.status, 200);
+  assert(!(await json('/api/data')).body.topics.some(topic => topic.id === 'delete_conflict'));
 });
 
 test('日志查询按最新记录优先返回', async () => {

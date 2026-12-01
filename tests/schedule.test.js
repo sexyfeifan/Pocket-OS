@@ -16,11 +16,21 @@ function app() {
       style: {}, classList: { add() {}, remove() {}, toggle() {} }, focus() {}, select() {}, contains() {return false;}, showModal() {this.open=true;}, close() {this.open=false;}, querySelectorAll: () => [] });
     return elements.get(id);
   }
-  const context = vm.createContext({ console, PocketSchedule: schedule, PocketWorkflow: require('../workflow'), structuredClone,
+  function createElement(tag) {
+    if (tag !== 'div') return element('created');
+    return {
+      textContent: '',
+      get innerHTML() {
+        return String(this.textContent).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+    };
+  }
+  const context = vm.createContext({ console, PocketSchedule: schedule, PocketWorkflow: require('../workflow'),
+    PocketSyncMerge: require('../sync-merge'), structuredClone,
     setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame() {},
     document: { addEventListener() {}, removeEventListener() {}, activeElement: null,
       getElementById: element, querySelector: () => element('query'), querySelectorAll: () => [],
-      createElement: () => element('created') },
+      createElement, body: { appendChild: node => elements.set(node.id, node) } },
     window: { addEventListener() {}, innerWidth: 1200 }, navigator: { userAgent: 'test' },
     localStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k) || null },
     confirm: () => true, alert() {}, fetch: async () => ({ ok: true, json: async () => ({ _version: 1 }) })
@@ -227,6 +237,142 @@ test('保存中继续编辑会顺序保存，版本号连续，不取消在途�
   assert.equal(requests[0]._version, 0); assert.equal(requests[1]._version, 1);
   assert.equal(requests[1].productionSteps[2].endDate, '2026-09-24');
   assert.equal(a.run('_topicConflicts.size'), 0);
+});
+
+const reply = (body, status = 200) => ({ ok: status < 300, status, json: async () => structuredClone(body) });
+
+test('409 后使用最新版本重试独立变更，其他设备的备注和多段拍摄都保留', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 }, writes = [];
+  const server = { ...base, _version: 2, notes: {'2026-09-08': '带备用电池'} };
+  a.context.fetch = async (url, options) => {
+    if (url === '/api/data') return reply({ topics: [base] });
+    const posted = JSON.parse(options.body);
+    writes.push(posted);
+    return writes.length === 1 ? reply({serverTopic: server}, 409) : reply({topic: {...posted, _version: 3}});
+  };
+  await a.run('loadData()');
+  a.run("updateStepSegmentDate('test',1,1,'end','2026-09-09')");
+  await a.run('flushSave()');
+  assert.equal(a.run('_topicConflicts.size'), 0);
+  assert.equal(a.data()._version, 2);
+  await a.run('flushSave()');
+  assert.equal(writes[0]._version, 1);
+  assert.equal(writes[1]._version, 2);
+  assert.deepEqual(writes[1].notes, server.notes);
+  assert.deepEqual(schedule.ranges(writes[1].productionSteps[1]), [
+    {start:'2026-09-03',end:'2026-09-04'}, {start:'2026-09-08',end:'2026-09-09'}
+  ]);
+  assert.equal(a.data()._version, 3);
+});
+
+test('在途编辑以实际提交快照作为基线，同一字段冲突须在对比框手动选择', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  let finish, writes = 0;
+  a.context.fetch = async (url, options) => {
+    if (url === '/api/data') return reply({ topics: [base] });
+    const posted = JSON.parse(options.body);
+    if (++writes === 1) {
+      await new Promise(resolve => { finish = resolve; });
+      return reply({ topic: {...posted, _version: 2} });
+    }
+    return reply({ serverTopic: {...posted, _version: 3, title: '服务器的新名称'} }, 409);
+  };
+  await a.run('loadData()');
+  a.run("appState.topics[0].projectCode='EX-42';markDirty('test');saveData()");
+  const first = a.run('flushSave()');
+  a.run("commitTitle('test','本机的新名称')");
+  finish();
+  await first;
+  assert.equal(a.run("_topicBases.get('test').title"), base.title);
+  await a.run('flushSave()');
+  assert.equal(a.run('_topicConflicts.size'), 1);
+  a.run("openTopicConflictReview('test')");
+  const dialog = a.element('topic-conflict-review');
+  assert.match(dialog.innerHTML, /本机的新名称/);
+  assert.match(dialog.innerHTML, /服务器的新名称/);
+  a.run('applyTopicConflictReview()');
+  assert.equal(a.run('_topicConflicts.size'), 1);
+  dialog.querySelectorAll = () => [{dataset: {syncIndex:'0'}, value:'server'}];
+  a.run('applyTopicConflictReview()');
+  assert.equal(a.run('_topicConflicts.size'), 0);
+  assert.equal(a.data().title, '服务器的新名称');
+  assert.equal(a.data().projectCode, 'EX-42');
+});
+
+test('SSE 与保存交错时丢弃过时的项目列表，保留已经提交的项目', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  const readingStarted = Promise.withResolvers();
+  const finishReading = Promise.withResolvers();
+  let reads = 0, saved;
+  a.context.fetch = async (url, options) => {
+    if (url !== '/api/data') {
+      saved = {...JSON.parse(options.body), _version: 2};
+      return reply({topic: saved});
+    }
+    if (++reads === 1) {
+      readingStarted.resolve();
+      await finishReading.promise;
+      return reply({topics: []});
+    }
+    return reply({topics: [saved]});
+  };
+  const refresh = a.run('_sseSource={};refreshSyncedTopics(_sseSource)');
+  await readingStarted.promise;
+  a.run("commitTitle('test','保留本机提交')");
+  await a.run('flushSave()');
+  finishReading.resolve();
+  await refresh;
+  assert.equal(reads, 2);
+  assert.equal(a.data().title, '保留本机提交');
+  assert.equal(a.data()._version, 2);
+});
+
+test('刷新能用保存在草稿中的基线合并独立修改，跨恢复纪元时只恢复草稿供人工处理', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  a.run("commitTitle('test','未保存的新名称')");
+  const pending = a.context.localStorage.getItem('pocket_os_pending');
+  assert.equal(JSON.parse(pending).bases[0].title, base.title);
+
+  const remote = {...base, _version: 2, notes: {'2026-09-08': '服务器备注'}};
+  const b = app();
+  b.context.localStorage.setItem('pocket_os_pending', pending);
+  b.context.fetch = async () => reply({topics: [remote]});
+  await b.run('loadData()');
+  assert.equal(b.data().title, '未保存的新名称');
+  assert.deepEqual(b.data().notes, remote.notes);
+  assert.equal(b.run('_dirtyTopics.size'), 1);
+
+  const c = app();
+  c.context.localStorage.setItem('pocket_os_pending', pending);
+  c.context.fetch = async () => reply({topics: [{...remote, _syncEpoch:'backup-restore'}]});
+  await c.run('loadData()');
+  assert.equal(c.run('_topicConflicts.size'), 1);
+  assert.equal(c.run('_dirtyTopics.size'), 0);
+  assert.equal(c.data().title, '未保存的新名称');
+  assert.match(c.run('projectEditorHtml(appState.topics[0])'), /本机草稿另存为新项目/);
+});
+
+test('SSE 判断远端已删除时保留本机草稿，另存使用不同的项目 ID', async () => {
+  const a = app(), base = { ...a.data(), _version: 1, feishuBinding: {workItem: 'example'} };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  a.run("commitTitle('test','留存拍摄草稿')");
+  a.context.fetch = async () => reply({topics: []});
+  await a.run("_sseSource={};refreshSyncedTopics(_sseSource,{id:'test'})");
+  assert.equal(a.run("_topicConflicts.get('test').serverTopic"), null);
+  assert.equal(a.run('_dirtyTopics.size'), 0);
+  a.run("selectTopic=()=>{};resolveConflictCopy('test')");
+  assert.equal(a.run('appState.topics.length'), 1);
+  const copy = a.data();
+  assert.notEqual(copy.id, base.id);
+  assert.equal(copy._version, 0);
+  assert.equal(copy.title, '留存拍摄草稿（本机副本）');
+  assert.equal(copy.feishuBinding, undefined);
+  assert.deepEqual(copy.productionSteps, base.productionSteps);
 });
 
 test('单日工序改开始日期仍为一天；无开始日期时设置结束也可建立单日节点', () => {

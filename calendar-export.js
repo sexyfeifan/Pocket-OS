@@ -15,7 +15,9 @@ function eventsForExport(topics, { from, to }, { includeNotes = false } = {}) {
     if (rawTopic.completed) continue;
     const topic = includeNotes ? rawTopic : Workflow.publicTopic(rawTopic);
     for (const step of topic.productionSteps || []) {
-      const state = Workflow.stateLabels[Workflow.stepState(topic, step)];
+      const status = Workflow.stepState(topic, step);
+      if (Workflow.exceptionKinds.includes(status)) continue;
+      const state = Workflow.stateLabels[status];
       for (const { start, end } of Schedule.ranges(step)) {
         if (start > to || end < from) continue;
         events.push({

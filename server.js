@@ -9,6 +9,7 @@ const { isDeepStrictEqual } = require('node:util');
 const Workflow = require('./workflow');
 const ImportModel = require('./import-model');
 const CalendarExport = require('./calendar-export');
+const Canbox = require('./canbox-model');
 const { BackupStore, readTopicDirectory, topicsForRestore, settingsForRestore } = require('./backup-store');
 let importService;
 
@@ -132,7 +133,7 @@ app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.ht
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get(['/view','/canbox'], (req, res) => res.sendFile(path.join(__dirname, 'view.html')));
 app.get('/view.webmanifest', (req, res) => res.json({ name:'Pocket OS 只读看板', short_name:'排期看板', start_url:'/view', scope:'/view', display:'standalone', theme_color:'#FAF7F2', background_color:'#FAF7F2', icons:[{src:'/icon-192.png',sizes:'192x192',type:'image/png'},{src:'/icon-512.png',sizes:'512x512',type:'image/png'}] }));
-for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js','sync-merge.js','draft-store.js'])
+for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js','sync-merge.js','draft-store.js','canbox-model.js'])
   app.get('/' + file, (req, res) => res.sendFile(path.join(__dirname, file)));
 app.get('/manifest.json', (req, res) => res.sendFile(path.join(__dirname, 'manifest.json')));
 app.get('/icon-192.png', (req, res) => res.sendFile(path.join(__dirname, 'icon-192.png')));
@@ -348,10 +349,20 @@ app.post('/api/topic/:id', async (req, res) => {
 
       ImportModel.businessFieldsValid(topic);
       ImportModel.protectedMetadata(existing, topic);
+      const binding = topic.canboxImport;
+      if (binding?.sourceUrl && Array.isArray(binding.sourceRefs) && binding.sourceRefs.length &&
+          !isDeepStrictEqual(binding, existing?.canboxImport)) {
+        const bound = Canbox.existingBinding(await readAllTopics(), binding, topic.id);
+        if (bound) return { duplicateCanbox: true, existing, bound };
+      }
       const saved = await persistTopic(existing, topic);
       return { saved };
     });
 
+    if (saveResult.duplicateCanbox) {
+      return res.status(409).json({ success: false, error: 'canbox-already-bound',
+        message: '通告已关联到「' + saveResult.bound.title + '」', serverTopic: saveResult.existing });
+    }
     if (saveResult.conflict) {
       return res.status(409).json({
         success: false, error: 'conflict',

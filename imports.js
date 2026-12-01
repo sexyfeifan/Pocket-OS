@@ -9,7 +9,7 @@ var PocketImports = (() => {
   const mappingFields = {
     'field:title':'项目名称', 'field:projectCode':'项目号', 'field:formats':'横竖屏',
     'field:advertising':'广告项目', 'field:cooperationPlatforms':'合作渠道', 'field:platforms':'发布平台',
-    'field:outlineDocument':'大纲文档', 'field:scriptDocument':'脚本文档',
+    'field:outlineDocument':'大纲文档', 'field:scriptDocument':'脚本文档', 'field:publishDate':'发布时间字段',
     'step:outline':'大纲节点', 'step:script':'脚本节点', 'step:shoot':'拍摄节点',
     'step:acopy':'ACO 节点', 'step:bcopy':'BCO 节点', 'step:publish':'发布节点'
   };
@@ -154,6 +154,7 @@ var PocketImports = (() => {
       '先列出项目名称、项目号与唯一 ID 等待我选择，再读取字段元数据和完整的节点分页。按工作流模板及稳定字段/节点 ID 映射，不能按名称猜测或漏页。\n' +
       '整理项目名称、项目号、横竖屏、广告项目（有广告/无广告/未填写）、合作渠道、发布平台，及大纲、脚本、拍摄、ACO、BCO、发布的计划日期。文档链接与日期分开；实际完成时间不作为计划日期。\n' +
       'GET /api/agent/v1/mappings 查询已确认模板映射；冲突项请询问。未填日期留空，不倒排、不合并不连续拍摄段。发布时间字段与发布节点都提交，冲突由我选择。\n' +
+      'fields 中每个值都要带上对应 fieldKeys 里的真实字段 ID（项目名称可用系统 ID name）。未读取就省略；确认空值时用 null。若来源 ID 与已确认的模板映射不一致，请让我核对映射。\n' +
       'POST /api/agent/v1/imports 提交符合 schemaVersion=1 的候选数据，携带 Idempotency-Key；同一次请求重试必须使用同一个键和完全相同的内容，重新读取或修改内容时使用新键。\n' +
       '仅生成待确认草稿，返回 reviewPath 让我在 Pocket OS 手动绑定或新建、预览并确认。失败不要宣称成功。Token 只从密钥配置读取，不要输出。';
   }
@@ -245,10 +246,11 @@ var PocketImports = (() => {
         (item.result ? button('topic', '打开 Pocket OS 项目', item.result.topicId) : '') + button('list', '返回列表'));
       return;
     }
+    const suggestedTitle = item.fieldIssues?.some(issue => issue.key === 'title') ? '' : item.payload.fields.title;
     shell('选择导入目标', header + '<label class="editor-field">导入方式<select id="import-mode"><option value="bind">绑定 / 更新已有项目</option><option value="create">创建新项目</option></select></label>' +
       '<label class="editor-field" id="import-existing">Pocket OS 项目<select id="import-topic"><option value="">请手动选择</option>' +
       appState.topics.map(t => '<option value="' + esc(t.id) + '"' + (targetId === t.id ? ' selected' : '') + '>' + esc(t.title + (t.projectCode ? ' · ' + t.projectCode : '') + (t.completed ? '（已归档）' : '')) + '</option>').join('') +
-      '</select></label><label class="editor-field" id="import-new" hidden>新项目名称<input id="import-title" maxlength="200" value="' + esc(item.payload.fields.title || '') + '"></label>' +
+      '</select></label><label class="editor-field" id="import-new" hidden>新项目名称<input id="import-title" maxlength="200" value="' + esc(suggestedTitle || '') + '"></label>' +
       (item.boundTopicId ? '<p class="workflow-help">已找到这个飞书 ID 的现有绑定。仍需你核对后确认，不会自动更新。</p>' : '') +
       '<p class="workflow-help">下一步逐项选择字段和日期。全部不勾选时，仅建立 / 更新来源绑定，不改变项目内容。</p>',
       button('list', '返回列表') + button('dismiss-confirm', '忽略这条记录') + button('preview', '预览字段与日期', '', true));
@@ -260,8 +262,10 @@ var PocketImports = (() => {
     const body = { mode:$('import-mode').value, topicId:$('import-topic').value, title:$('import-title').value.trim() };
     const p = await request('/imports/' + state.item.id + '/preview', 'POST', body);
     state.preview = p; state.mode = body.mode;
+    const fieldNotice = p.fieldIssues?.length ? '<div class="import-warning" role="status"><p>以下字段需由 Agent 核对后重新提交。其余字段和节点可继续确认。</p><ul>' +
+      p.fieldIssues.map(issue => '<li>' + esc(issue.message) + '</li>').join('') + '</ul></div>' : '';
     const html = '<p class="workflow-help">只应用勾选项。已有值默认保留，空值不自动清空；未勾选的节点、备注、Canbox 绑定、完成和异常状态都不改变。</p>' +
-      '<div class="import-differences">' + p.rows.map((r, i) => '<article class="import-difference' + (r.conflict || r.options ? ' import-conflict' : '') + '">' +
+      fieldNotice + '<div class="import-differences">' + p.rows.map((r, i) => '<article class="import-difference' + (r.conflict || r.options ? ' import-conflict' : '') + '">' +
         '<label class="import-select"><input type="checkbox" data-import-row="' + i + '"' + (r.selected ? ' checked' : '') + (r.locked ? ' disabled' : '') + '><strong>' + esc(r.label) + '</strong></label>' +
         '<div class="import-values"><p><small>Pocket OS 当前</small>' + esc(valueText(r.current)) + '</p><p><small>飞书新值</small>' + esc(valueText(r.incoming)) +
         '</p>' + (r.previous !== null ? '<p><small>上次读取的飞书值</small>' + esc(valueText(r.previous)) + '</p>' : '') + '</div>' +

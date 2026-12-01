@@ -89,16 +89,19 @@
           "fields": {
             "type": "object",
             "additionalProperties": false,
+            "description": "只提交已核实的字段。确认为空时传 null（项目名称必须是非空文字）；省略未读取的字段。广告枚举使用有广告或无广告。",
             "properties": {
               "title": {
                 "type": "string",
                 "minLength": 1,
+                "pattern": "\\S",
                 "maxLength": 200
               },
               "projectCode": {
                 "anyOf": [
                   {
                     "type": "string",
+                    "pattern": "\\S",
                     "maxLength": 100
                   },
                   {
@@ -203,9 +206,11 @@
           "fieldKeys": {
             "type": "object",
             "additionalProperties": false,
+            "description": "fields 中每个字段的飞书元数据 ID。值须为非空标识，且与该模板已由管理员保存的映射一致。只允许项目名称缺省为系统 ID name。发布时间字段的 ID 与发布节点 ID 分别提供。",
             "properties": {
               "title": {
                 "type": "string",
+                "default": "name",
                 "pattern": "^[A-Za-z0-9_-]{1,100}$"
               },
               "projectCode": {
@@ -390,8 +395,8 @@
     "/imports/validate": {
       "post": {
         "operationId": "validatePocketImport",
-        "summary": "校验导入数据格式（dry-run）",
-        "description": "提交前先校验数据格式，避免试错。不创建草稿，只返回校验结果。",
+        "summary": "校验导入数据和来源映射（dry-run）",
+        "description": "校验字段、来源 ID 和已确认的模板字段映射。仅返回校验结果。错误提示可以用于修正请求，校验通过后的 normalizedPayload 可以直接提交。",
         "requestBody": {
           "required": true,
           "content": {
@@ -458,7 +463,7 @@
       "post": {
         "operationId": "submitPocketImportDraft",
         "summary": "提交候选项目，不写入项目",
-        "description": "fields 中每个字段必须提供对应 fieldKeys（title 默认 name）；空值仅作为清空候选，必须由人额外确认。来源字段/节点实际 ID 必须来自元数据，不要按名字猜测。时间戳先按项目时区转换为日期。请求上限 64KB，待确认最多 250 条。相同键重试需使用相同内容，读取新版本用新键。",
+        "description": "fields 中每个字段都要提供对应的真实 fieldKeys，项目名称可以使用系统 ID name。已保存映射的字段必须使用匹配的来源 ID。省略未读取的字段。确认为空时用 null，清空已有值仍需人工确认。节点计划时间按项目时区转换为日期。请求上限 64KB，待确认最多 250 条。相同键重试需使用相同内容，读取新版本用新键。",
         "parameters": [
           {
             "name": "Idempotency-Key",

@@ -88,6 +88,25 @@ test('完整恢复会删除备份中不存在的旧选题', async () => {
   assert.equal(saved.body.topic.title, 'kept');
 });
 
+test('两台设备同时导入同一通告时只保存一份，原项目可以保存已关联通告', async () => {
+  const sourceUrl = 'https://canbox.example.invalid';
+  const makeTopic = id => ({ id, title: id, productionSteps: [], canboxImport: {
+    source: 'canbox', sourceUrl, sourceRefs: ['notice:concurrent']
+  } });
+  const write = topic => json('/api/topic/' + topic.id, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(topic) });
+  const attempts = await Promise.all([write(makeTopic('canbox-one')), write(makeTopic('canbox-two'))]);
+  assert.deepEqual(attempts.map(result => result.res.status).sort(), [200, 409]);
+  const duplicate = attempts.find(result => result.res.status === 409).body;
+  const saved = attempts.find(result => result.res.status === 200).body.topic;
+  assert.equal(duplicate.error, 'canbox-already-bound');
+  assert.equal(duplicate.serverTopic, null);
+  assert(duplicate.message.includes(saved.title));
+  const update = { ...saved, canboxImport: { ...saved.canboxImport, sourceRefs: [...saved.canboxImport.sourceRefs, 'notice:additional'] } };
+  assert.equal((await write(update)).res.status, 200);
+  assert.equal((await json('/api/data')).body.topics.filter(topic => topic.id.startsWith('canbox-')).length, 1);
+});
+
 test('全量导入拒绝目录穿越和重复 ID', async () => {
   const traversal = await json('/api/data', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

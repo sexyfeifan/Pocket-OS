@@ -114,18 +114,26 @@
     ];
   }
   function snapshot(topic) {
-    return (topic.productionSteps || []).map(s => ({ key: s.key, name: s.name, color: s.color, ranges: S.ranges(s) }));
+    return (topic.productionSteps || []).map(s => ({
+      key: s.key, name: s.name, color: s.color, skipped: !!s.skipped,
+      ranges: S.ranges(s.skipped ? { ...s, skipped:false } : s)
+    }));
   }
   function diff(before, after) {
     const keys = [...new Set([...before, ...after].map(s => s.key))];
     return keys.flatMap(key => {
       const a = before.find(s => s.key === key), b = after.find(s => s.key === key);
-      if (a && b && JSON.stringify(a.ranges) === JSON.stringify(b.ranges)) return [];
+      if (a && b && !!a.skipped === !!b.skipped && JSON.stringify(a.ranges) === JSON.stringify(b.ranges)) return [];
       return [{ key, name: b?.name || a?.name || key, before: a?.ranges || [], after: b?.ranges || [],
+        beforeSkipped: !!a?.skipped, afterSkipped: !!b?.skipped,
         added: !a, removed: !b }];
     });
   }
   function rangeText(ranges) { return ranges.length ? ranges.map(r => r.start === r.end ? r.start : `${r.start} ~ ${r.end}`).join('，') : '未安排'; }
+  function plannedRangeText(ranges, skipped) {
+    if (!skipped) return rangeText(ranges);
+    return ranges.length ? `不适用（保留计划 ${rangeText(ranges)}）` : '不适用';
+  }
   function publicTopic(t) {
     // Explicit allowlist: no settings, API keys, source imports, drafts or history.
     const steps = [...(t.productionSteps || [])];
@@ -194,5 +202,5 @@
     }).join('');
   }
 
-  return { DEFAULT_ZONE, setClock, validZone, zone, day, mode, stateLabels, exceptionKinds, stepState, settled, dateText, stats, progressText, lifecycle, lifecycleLabels, scheduleStatus, events, outlook, outlookText, attention, overviewPanels, snapshot, diff, rangeText, publicTopic, templates, blueprint, copyStructure, businessText, platformIcons, formatIcons };
+  return { DEFAULT_ZONE, setClock, validZone, zone, day, mode, stateLabels, exceptionKinds, stepState, settled, dateText, stats, progressText, lifecycle, lifecycleLabels, scheduleStatus, events, outlook, outlookText, attention, overviewPanels, snapshot, diff, rangeText, plannedRangeText, publicTopic, templates, blueprint, copyStructure, businessText, platformIcons, formatIcons };
 });

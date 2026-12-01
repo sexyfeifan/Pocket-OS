@@ -43,6 +43,10 @@
     else delete step.segments;
     step.duration = duration(step);
   }
+  function setPlannedRanges(step, items, skipped = step.skipped) {
+    setRanges(step, items);
+    if (skipped !== undefined) step.skipped = skipped;
+  }
   function clear(step) {
     step.startDate = ''; step.endDate = ''; step.cleared = true;
     delete step.segments; delete step._prevStart; delete step._prevEnd;
@@ -86,5 +90,5 @@
     const publish = (topic.productionSteps || []).find(s => s.key === 'publish');
     topic.publishDate = ranges(publish)[0]?.start || '';
   }
-  return { validDate, addDays, ranges, duration, setRanges, clear, updateDate, updateSegment, move, blankSteps, syncPublish };
+  return { validDate, addDays, ranges, duration, setRanges, setPlannedRanges, clear, updateDate, updateSegment, move, blankSteps, syncPublish };
 });

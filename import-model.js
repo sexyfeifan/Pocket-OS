@@ -10,6 +10,7 @@ const fields = {
   cooperationPlatforms: '合作渠道', platforms: '发布平台',
   outlineDocument: '大纲文档', scriptDocument: '脚本文档'
 };
+const fieldLabels = { ...fields, publishDate: '发布时间' };
 const steps = {
   outline: ['大纲提交', '#C2B4DB'], script: ['脚本', '#A3D9A5'], shoot: ['拍摄', '#A5C8E1'],
   acopy: ['ACO', '#F2D98B'], bcopy: ['BCO', '#E8C97A'], publish: ['发布', '#B37D56']
@@ -66,7 +67,7 @@ function fieldValue(key, value) {
 }
 function sourceKey(source) { return [source.host, source.projectKey, source.workItemType, source.workItemId].join('/'); }
 function templateKey(source) { return [source.host, source.projectKey, source.workItemType, source.templateId].join('/'); }
-function normalize(input, now = Date.now()) {
+function normalize(input, now = Date.now(), { legacyReplay = false } = {}) {
   object(input, '导入', ['schemaVersion', 'source', 'fields', 'nodes', 'fieldKeys']);
   if (input.schemaVersion !== 1) fail('schemaVersion 必须为 1');
   object(input.source, 'source', ['host', 'projectKey', 'workItemType', 'workItemId', 'templateId', 'url', 'updatedAt', 'fetchedAt']);
@@ -78,21 +79,22 @@ function normalize(input, now = Date.now()) {
   for (const key of ['updatedAt', 'fetchedAt']) source[key] = instant(input.source[key], key);
   if (Date.parse(source.updatedAt) > Date.parse(source.fetchedAt) || Date.parse(source.fetchedAt) > now + 300000)
     fail('来源时间无效：更新时间不能晚于读取时间，读取时间不能在未来');
-  object(input.fields, 'fields', [...Object.keys(fields), 'publishDate']);
-  object(input.fieldKeys, 'fieldKeys', [...Object.keys(fields), 'publishDate']);
+  object(input.fields, 'fields', Object.keys(fieldLabels));
+  object(input.fieldKeys, 'fieldKeys', Object.keys(fieldLabels));
   const values = {}, fieldKeys = {};
   for (const key of Object.keys(input.fields).sort()) {
-    if (key === 'publishDate') {
-      if (input.fields[key] !== null && input.fields[key] !== '' && !S.validDate(input.fields[key])) fail('发布时间不是有效日期，格式如：2026-09-20');
-      values[key] = input.fields[key] || '';
-    } else values[key] = fieldValue(key, input.fields[key]);
-    // fieldKeys 接受 null 或空字符串，使用默认值
-    const fieldKey = input.fieldKeys?.[key];
-    if (fieldKey === null || fieldKey === '' || fieldKey === undefined) {
-      fieldKeys[key] = key === 'title' ? 'name' : '';
-    } else {
-      fieldKeys[key] = id(fieldKey, key + ' 对应的飞书字段 ID');
+    const value = input.fields[key], sourceId = input.fieldKeys[key], label = fieldLabels[key];
+    if (!legacyReplay && typeof value === 'string' && !value.trim()) {
+      fail(key === 'title' ? '项目名称不能为空' : label + '为空时请传 null；未读取时请省略该字段');
     }
+    if (key === 'publishDate') {
+      if (value !== null && value !== '' && !S.validDate(value)) fail('发布时间不是有效日期，格式如：2026-09-20');
+      values[key] = value || '';
+    } else values[key] = fieldValue(key, value);
+    if (key === 'title' && sourceId === undefined) fieldKeys[key] = 'name';
+    else if (legacyReplay && (sourceId === null || sourceId === '' || sourceId === undefined)) {
+      fieldKeys[key] = key === 'title' ? 'name' : '';
+    } else fieldKeys[key] = id(sourceId, label + '对应的飞书字段 ID');
   }
   if (!Array.isArray(input.nodes) || input.nodes.length > 6) fail('nodes 需要数组，最多六个映射节点');
   const seen = new Set();
@@ -212,4 +214,4 @@ function businessFieldsValid(topic) {
   for (const key of Object.keys(fields).filter(k => k !== 'title')) if (own(topic, key)) fieldValue(key, topic[key]);
 }
 module.exports = { normalize, sourceKey, templateKey, rowsFor, applyRows, newTopic, protectedMetadata,
-  businessFieldsValid, clone, same, fields, steps, fail, id, string, empty };
+  businessFieldsValid, clone, same, fields, fieldLabels, steps, fail, id, string, empty };

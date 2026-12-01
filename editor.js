@@ -55,7 +55,8 @@ function topicConflictHtml(topic, conflict) {
     return `<div class="node-exception sync-conflict"><p>${plan.conflicts.length ? '两台设备修改了相同的内容，请逐项选择。' : '可以合并当前两份修改。'}</p>
       <button class="editor-button" onclick="openTopicConflictReview('${topic.id}')">对比并合并</button></div>`;
   }
-  const message = !conflict.serverTopic ? '这个项目已在另一台设备删除。本机草稿可另存为新项目。'
+  const message = plan.reason === 'canbox-already-bound' ? '此通告已关联到其他项目。本机草稿可以另存，但副本不会保留通告关联。'
+    : !conflict.serverTopic ? '服务器没有这个项目。本机草稿可另存为新项目。'
     : '两份数据缺少可核对的共同版本。本机草稿可另存为新项目。';
   return `<div class="node-exception sync-conflict"><p>${message}</p><div class="workflow-fields">
     <button class="editor-button" onclick="resolveConflictCopy('${topic.id}')">本机草稿另存为新项目</button>

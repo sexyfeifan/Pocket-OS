@@ -9,7 +9,7 @@ const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const templateIds = ['projectKey', 'workItemType', 'templateId'];
 const mappingHosts = ['project.feishu.cn', 'meegle.com'];
 const mappingKeys = new Set([
-  ...Object.keys(M.fields).map(key => 'field:' + key),
+  ...Object.keys(M.fieldLabels).map(key => 'field:' + key),
   ...Object.keys(M.steps).map(key => 'step:' + key)
 ]);
 const draftIdPattern = /^fi_[a-f0-9]{40}$/;
@@ -127,9 +127,31 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
       mappingKeys.has(key) && typeof value === 'string' && sourceIdPattern.test(value)
     );
   }
+  function confirmedMapping(stored) {
+    return stored?.updatedBy === 'editor' ? Object.fromEntries(mappingEntries(stored.mapping)) : null;
+  }
+  async function reviewableFields(payload) {
+    const configured = confirmedMapping(await readJson(mappingPath(payload.source), null)) || {};
+    const fields = { ...payload.fields }, issues = [];
+    for (const key of Object.keys(fields)) {
+      const sourceId = payload.fieldKeys?.[key];
+      const expected = configured['field:' + key];
+      const missing = typeof sourceId !== 'string' || !sourceIdPattern.test(sourceId);
+      if (missing || (expected && expected !== sourceId)) {
+        const label = M.fieldLabels[key];
+        issues.push({ key, message: missing ? label + '缺少来源字段 ID' : label + '的来源字段 ID 与已确认的映射 ' + expected + ' 不一致' });
+        delete fields[key];
+      }
+    }
+    return { payload: { ...payload, fields }, issues };
+  }
+  async function requireApprovedFieldIds(payload) {
+    const { issues } = await reviewableFields(payload);
+    if (issues.length) M.fail(issues.map(issue => issue.message).join('；') + '，请核对飞书元数据后重新提交');
+  }
   async function templateMapping(template, learn = false) {
     const stored = await readJson(mappingPath(template), null);
-    const confirmed = stored?.updatedBy === 'editor' ? Object.fromEntries(mappingEntries(stored.mapping)) : null;
+    const confirmed = confirmedMapping(stored);
     const candidates = new Map();
     function collect(mapping) {
       for (const [key, value] of mappingEntries(mapping)) {
@@ -209,12 +231,15 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
   agent.post('/imports/validate', route(async (req, res) => {
     try {
       const payload = M.normalize(req.body);
+      await lock(() => requireApprovedFieldIds(payload));
       res.json({
         valid: true,
-        message: '数据格式校验通过',
-        normalizedPayload: payload
+        message: '数据格式和字段映射校验通过',
+        normalizedPayload: { ...payload, fields: Object.fromEntries(Object.entries(payload.fields)
+          .map(([key, value]) => [key, value === '' ? null : value])) }
       });
     } catch (error) {
+      if (error.status !== 400) throw error;
       res.json({
         valid: false,
         error: error.message,
@@ -225,15 +250,19 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
   agent.post('/imports', route(async (req, res) => {
     const key = req.headers['idempotency-key'];
     if (typeof key !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(key)) M.fail('需要 Idempotency-Key 请求头（1～128 个字母、数字或 _ . : -）');
-    const payload = M.normalize(req.body), digest = hash(JSON.stringify(payload));
     const result = await lock(async () => {
       const config = await authenticate(req);
       const id = 'fi_' + hash(config.id + ':' + key).slice(0, 40);
       const existing = await readJson(draftPath(id), null);
       if (existing) {
-        if (existing.digest !== digest) M.fail('相同 Idempotency-Key 对应不同内容，请用新请求键', 409);
+        let retry;
+        try { retry = M.normalize(req.body, undefined, { legacyReplay: true }); }
+        catch (error) { if (error.status !== 400) throw error; }
+        if (!retry || existing.digest !== hash(JSON.stringify(retry))) M.fail('相同 Idempotency-Key 对应不同内容，请用新请求键', 409);
         return { item: await recover(existing, await readTopics()), repeated: true };
       }
+      const payload = M.normalize(req.body), digest = hash(JSON.stringify(payload));
+      await requireApprovedFieldIds(payload);
       if ((await drafts()).filter(d => d.status === 'pending').length >= 250) M.fail('待确认导入已达 250 条，请先处理或忽略已有记录', 409);
       const item = { id, digest, owner: config.id, payload, status: 'pending', receivedAt: new Date().toISOString() };
       await write(draftPath(id), item);
@@ -350,7 +379,8 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
     const result = await lock(async () => {
       const topics = await readTopics(), item = await recover(await draft(req.params.id), topics);
       const bound = topics.find(t => t.feishuBinding && M.sourceKey(t.feishuBinding.source) === M.sourceKey(item.payload.source));
-      return { ...summary(item), payload: item.payload, boundTopicId: bound?.id || null };
+      const fieldIssues = item.status === 'pending' ? (await reviewableFields(item.payload)).issues : [];
+      return { ...summary(item), payload: item.payload, boundTopicId: bound?.id || null, fieldIssues };
     });
     res.json(result);
   }));
@@ -396,16 +426,18 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
         if (topics.some(t => t.id === topic.id)) M.fail('目标项目已存在，请选择绑定或提交新记录', 409);
       }
       checkBinding(topic, item.payload, topics);
-      const rows = M.rowsFor(topic, item.payload, req.body.mode);
+      const { payload, issues: fieldIssues } = await reviewableFields(item.payload);
+      const rows = M.rowsFor(topic, payload, req.body.mode);
       // The human-selected new name wins over the Agent's suggested title.
       if (req.body.mode === 'create') {
         const titleRow = rows.find(r => r.id === 'field:title');
         if (titleRow) { titleRow.locked = true; titleRow.selected = false; }
       }
       return preview({ type: 'import', draftId: item.id, mode: req.body.mode, topicId: topic.id,
-        topicVersion: topic._version || 0, before: projectSnapshot(topic), newTopic: req.body.mode === 'create' ? topic : null, rows });
+        topicVersion: topic._version || 0, before: projectSnapshot(topic), newTopic: req.body.mode === 'create' ? topic : null, rows, fieldIssues });
     });
-    res.json({ previewId: value.id, expiresAt: value.expiresAt, topicId: value.topicId, topicVersion: value.topicVersion, rows: value.rows });
+    res.json({ previewId: value.id, expiresAt: value.expiresAt, topicId: value.topicId, topicVersion: value.topicVersion,
+      rows: value.rows, fieldIssues: value.fieldIssues });
   }));
   admin.post('/imports/:id/apply', route(async (req, res) => {
     const result = await lock(async () => {
@@ -418,6 +450,8 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
       if (p.mode === 'create') { if (topic) M.fail('目标项目已存在', 409); topic = p.newTopic; }
       else if (!topic || (topic._version || 0) !== p.topicVersion) M.fail('项目已被修改或删除，请重新预览', 409);
       checkBinding(topic, item.payload, topics);
+      const { issues } = await reviewableFields(item.payload);
+      if (!M.same(p.fieldIssues, issues)) M.fail('预览后字段映射已变更，请重新预览', 409);
       const applied = M.applyRows(topic, p.rows, req.body.selected, req.body);
       const at = new Date().toISOString(), next = applied.topic;
       const previousBinding = topic.feishuBinding && M.templateKey(topic.feishuBinding.source) === M.templateKey(item.payload.source)

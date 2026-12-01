@@ -371,9 +371,11 @@
             <h3 class="text-sm font-semibold text-coffee">选择要导入的项目</h3>
             <button onclick="canboxSelectAll()" class="text-xs text-brand hover:text-brand-dark">全选</button>
           </div>
+          <p class="text-xs text-coffee-light mb-2">缺少相同商单号的同名通告会分开显示。确认属于同一项目时，可勾选后合并。</p>
           <div id="canbox-project-list" class="space-y-2 mb-4 max-h-[300px] overflow-y-auto"></div>
-          <div class="flex items-center gap-3">
+          <div class="flex items-center flex-wrap gap-3">
             <button onclick="importCanboxSelected()" class="px-4 py-2 bg-brand text-white text-sm rounded-lg hover:bg-brand-dark transition-colors font-medium">导入选中项目</button>
+            <button type="button" onclick="combineCanboxSelected()" class="px-4 py-2 border border-beige-300 rounded-lg text-sm text-coffee hover:bg-beige-100">合并选中通告</button>
             <button id="canbox-bind-btn" onclick="previewCanboxBinding()" class="px-4 py-2 bg-sage-bg text-sage-text text-sm rounded-lg hover:opacity-80 transition-colors font-medium hidden">绑定到当前选题</button>
             <span id="canbox-import-status" class="text-xs text-coffee-light"></span>
           </div>
@@ -462,6 +464,7 @@
   </div>
 
   <script src="/schedule.js"></script>
+  <script src="/canbox-model.js"></script>
   <script src="/sync-merge.js"></script>
   <script src="/draft-store.js"></script>
   <script src="/workflow.js"></script>
@@ -1131,7 +1134,9 @@
           const data = await res.json();
           if (!('serverTopic' in data)) throw new Error('Missing conflict snapshot');
           const remote = data.serverTopic ? prepareSyncedTopic(data.serverTopic) : null;
-          reconcileRemoteTopic(id, remote);
+          const duplicateCanbox = data.error === 'canbox-already-bound';
+          reconcileRemoteTopic(id, remote, { forceReview: duplicateCanbox ? 'canbox-already-bound' : '' });
+          if (duplicateCanbox) showToast(data.message, 'warn');
           renderAll();
         } else if (res.ok) {
           const data = await res.json();
@@ -2438,9 +2443,11 @@
   function closeCanboxImport() { document.getElementById('canbox-modal').classList.add('hidden'); }
 
   async function fetchCanboxProjects() {
-    const url = document.getElementById('canbox-url').value.trim();
+    const input = document.getElementById('canbox-url').value.trim();
     const password = document.getElementById('canbox-password').value.trim();
-    if (!url) { alert('请输入 API 地址'); return; }
+    let url;
+    try { url = PocketCanbox.sourceAddress(input); }
+    catch { showToast('请输入有效的通告系统地址', 'warn'); return; }
 
     appState.settings.canbox = { ...appState.settings.canbox, url,
       allowSelfSigned: document.getElementById('canbox-self-signed').checked };
@@ -2463,57 +2470,19 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
 
-      // API 返回格式: { "2025-12-01": [{name, type, location, status, ...}], ... }
-      // 按项目名聚合，记录所有拍摄日期
-      const projectMap = {};
-      if (typeof data === 'object' && !Array.isArray(data)) {
-        Object.entries(data).forEach(([date, items]) => {
-          if (!Array.isArray(items)) return;
-          items.forEach(item => {
-            const name = item.name || item.title || '未命名';
-            const key = name + '|' + (item.type || '');
-            if (!projectMap[key]) {
-              projectMap[key] = { name, type: item.type || '', location: item.location || '', laodao: item.laodao || false, platforms: item.platforms || [], orientations: item.orientations || [], dates: [], items: [], director: item.director || '', photographer: item.photographer || '', production: item.production || '', rd: item.rd || '', operational: item.operational || '', audio: item.audio || '', business: item.business || '', isAdvertiser: item.isAdvertiser || false, advertiserNo: item.advertiserNo || '' };
-            }
-            projectMap[key].dates.push(date);
-            projectMap[key].items.push({ ...item, date });
-            // 合并各职位人员（去重）
-            ['director','photographer','production','rd','operational','audio','business'].forEach(role => {
-              if (item[role]) {
-                const existing = projectMap[key][role] || '';
-                const existingNames = existing ? existing.split(/[,，、\s]+/) : [];
-                const newNames = item[role].split(/[,，、\s]+/).filter(n => n && !existingNames.includes(n));
-                if (newNames.length) projectMap[key][role] = existing ? existing + ', ' + newNames.join(', ') : newNames.join(', ');
-              }
-            });
-            if (item.advertiserNo && !projectMap[key].advertiserNo) projectMap[key].advertiserNo = item.advertiserNo;
-            if (item.orientations && item.orientations.length) projectMap[key].orientations = item.orientations;
-          });
-        });
-      }
-
-      canboxProjects = Object.values(projectMap).map(p => {
-        p.dates.sort();
-        p.shootDate = p.dates[0];
-        p.segments = detectShootSegments(p.dates);
-        const segText = formatSegments(p.segments);
-        p.dateRange = segText || (p.dates.length > 1 ? `${p.dates[0]} ~ ${p.dates[p.dates.length-1]}` : p.dates[0]);
-        p.dayCount = p.dates.length;
-        p.segmentCount = p.segments ? p.segments.length : 1;
-        return p;
-      });
-
+      canboxProjects = PocketCanbox.candidates(data, url);
       canboxSelected = new Set();
       status.textContent = `获取到 ${canboxProjects.length} 个项目`; status.className = 'text-xs text-green-600';
-      renderCanboxProjectList();
+      renderCanboxProjectList(true);
     } catch (e) {
       status.textContent = `连接失败: ${e.message}`; status.className = 'text-xs text-danger-text';
     }
   }
 
-  function renderCanboxProjectList() {
+  function renderCanboxProjectList(scrollToToday = false) {
     const el = document.getElementById('canbox-project-list');
     const container = document.getElementById('canbox-projects');
+    const previousScroll = el.scrollTop;
     container.classList.remove('hidden');
 
     if (!canboxProjects.length) {
@@ -2543,13 +2512,17 @@
         <div class="space-y-1 ${isToday ? 'px-1' : ''}">`;
       dateGroups[date].forEach(p => {
         const checked = canboxSelected.has(p.idx);
+        const bound = PocketCanbox.existingBinding(appState.topics, p);
+        const legacy = !bound && PocketCanbox.possibleLegacyBinding(appState.topics, p);
         html += `<label class="flex items-start gap-3 p-2 rounded-lg border ${checked ? 'border-brand bg-brand/5' : 'border-beige-200'} cursor-pointer hover:border-brand/50 transition-colors ${isPast ? 'opacity-60' : ''}">
           <input type="checkbox" ${checked ? 'checked' : ''} onchange="canboxToggleSelect(${p.idx})" class="w-4 h-4 rounded accent-[#B37D56] mt-0.5">
           <div class="flex-1 min-w-0">
             <div class="text-sm font-medium text-coffee truncate">${escapeHtml(p.name)}</div>
             <div class="flex items-center gap-2 mt-0.5 flex-wrap">
-              <span class="text-xs text-coffee-light">📅 ${p.dateRange}${p.segmentCount > 1 ? ` (${p.segmentCount}段)` : p.dayCount > 1 ? ` (${p.dayCount}天)` : ''}</span>
+              <span class="text-xs text-coffee-light">📅 ${escapeHtml(PocketWorkflow.rangeText(p.segments))}${p.segmentCount > 1 ? ` (${p.segmentCount}段)` : p.dayCount > 1 ? ` (${p.dayCount}天)` : ''}</span>
               ${p.type ? `<span class="text-xs px-1.5 py-0.5 rounded bg-sage-bg text-sage-text">${escapeHtml(p.type)}</span>` : ''}
+              ${p.advertiserNo ? `<span class="text-xs text-coffee-light">商单 ${escapeHtml(p.advertiserNo)}</span>` : ''}
+              ${bound ? `<span class="text-xs text-sage-text">已关联 ${escapeHtml(bound.title)}</span>` : legacy ? '<span class="text-xs text-brand">可能已导入</span>' : ''}
               ${p.location ? `<span class="text-xs text-coffee-light">📍 ${escapeHtml(p.location)}</span>` : ''}
               ${p.laodao ? '<span class="text-xs text-brand">老刀</span>' : ''}
               ${p.director ? `<span class="text-xs text-coffee-light">🎬 ${escapeHtml(p.director)}</span>` : ''}
@@ -2563,9 +2536,10 @@
     });
 
     el.innerHTML = html;
+    el.scrollTop = previousScroll;
 
     // 滚动到今天
-    setTimeout(() => {
+    if (scrollToToday) setTimeout(() => {
       const todayEl = document.getElementById('canbox-date-' + today);
       if (todayEl) todayEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 100);
@@ -2581,19 +2555,43 @@
     renderCanboxProjectList();
   }
 
+  function combineCanboxSelected() {
+    try {
+      const merged = PocketCanbox.combine([...canboxSelected].map(idx => canboxProjects[idx]));
+      const insertAt = Math.min(...canboxSelected);
+      canboxProjects = canboxProjects.filter((_, idx) => !canboxSelected.has(idx));
+      canboxProjects.splice(insertAt, 0, merged);
+      canboxSelected = new Set([insertAt]);
+      renderCanboxProjectList();
+    } catch (error) { showToast(error.message, 'warn'); }
+  }
+
+  function canboxBindingMetadata(p, shootSegments, previous) {
+    const keepRefs = previous?.sourceUrl === p.sourceUrl && Array.isArray(previous?.sourceRefs) &&
+      previous.sourceRefs.some(ref => p.sourceRefs?.includes(ref));
+    const sourceRefs = [...new Set([...(keepRefs ? previous.sourceRefs : []), ...(p.sourceRefs || [])])];
+    return { source: 'canbox', shootStart: shootSegments[0].start, shootEnd: shootSegments.at(-1).end,
+      dates: p.dates, shootSegments, location: p.location, type: p.type, laodao: p.laodao, director: p.director,
+      photographer: p.photographer, production: p.production, rd: p.rd, operational: p.operational, audio: p.audio,
+      business: p.business, isAdvertiser: p.isAdvertiser, advertiserNo: p.advertiserNo, orientations: p.orientations,
+      ...(sourceRefs.length ? { sourceUrl: p.sourceUrl, sourceRefs } : {}) };
+  }
+
   function importCanboxSelected() {
     if (!canboxSelected.size) { alert('请先选择要导入的项目'); return; }
     const status = document.getElementById('canbox-import-status');
     let imported = 0;
+    let skipped = 0;
 
     canboxSelected.forEach(idx => {
       const p = canboxProjects[idx];
       if (!p) return;
+      if (PocketCanbox.existingBinding(appState.topics, p)) { skipped++; return; }
+      const legacy = PocketCanbox.possibleLegacyBinding(appState.topics, p);
+      if (legacy && !confirm(`「${p.name}」可能已导入到「${legacy.title}」。仍要新建独立项目吗？`)) { skipped++; return; }
 
       const shootSegments = (p.segments || detectShootSegments(p.dates)).map(s => ({ start: s.start, end: s.end, label: s.label || '' }));
       if (!shootSegments.length) return;
-      const shootStart = shootSegments[0].start;
-      const shootEnd = shootSegments[shootSegments.length - 1].end;
       const platforms = p.platforms || [];
 
       // 只应用通告已提供的拍摄日期。
@@ -2605,19 +2603,22 @@
         projectType: '商业项目', platforms: Array.isArray(platforms) ? platforms : [],
         publishDate, preparationTasks: [], productionSteps, progressionMode:'calendar', timeZone:PocketWorkflow.DEFAULT_ZONE,
         createdAt: nowISO(), updatedAt: nowISO(),
-        canboxImport: { source: 'canbox', shootStart, shootEnd, dates: p.dates, shootSegments, location: p.location, type: p.type, laodao: p.laodao, director: p.director, photographer: p.photographer, production: p.production, rd: p.rd, operational: p.operational, audio: p.audio, business: p.business, isAdvertiser: p.isAdvertiser, advertiserNo: p.advertiserNo, orientations: p.orientations }
+        canboxImport: canboxBindingMetadata(p, shootSegments)
       };
       appState.topics.push(topic);
       markDirty(topic.id);
       imported++;
     });
 
+    const summary = `已选 ${imported} 个项目导入${skipped ? `，跳过 ${skipped} 个已关联或取消的项目` : ''}`;
+    status.textContent = summary;
+    status.className = imported ? 'text-xs text-green-600' : 'text-xs text-brand';
+    if (!imported) return;
     saveData(); renderAll();
-    status.textContent = `已导入 ${imported} 个项目`; status.className = 'text-xs text-green-600';
     logAction('canbox.import', null, { count: imported });
     closeCanboxImport();
-    if (imported) selectTopic(appState.topics[appState.topics.length - 1].id);
-    showToast(`已导入 ${imported} 个项目，已填写通告拍摄日期`, 'success');
+    selectTopic(appState.topics.at(-1).id);
+    showToast(summary, 'success');
   }
 
   function bindCanboxSelected(applyDates = true) {
@@ -2626,23 +2627,23 @@
     const p = canboxProjects[idx];
     const t = appState.topics.find(t => t.id === selectedTopicId);
     if (!t || !p) return;
+    const bound = PocketCanbox.existingBinding(appState.topics, p, t.id);
+    if (bound) { showToast(`通告已关联到「${bound.title}」`, 'warn'); return; }
 
     const shootSegments = (p.segments || detectShootSegments(p.dates)).map(s => ({ start: s.start, end: s.end, label: s.label || '' }));
     if (!shootSegments.length) { showToast('通告中没有有效拍摄日期', 'warn'); return; }
-    const shootStart = shootSegments[0].start;
-    const shootEnd = shootSegments[shootSegments.length - 1].end;
     const shoot = t.productionSteps.find(s => s.key === 'shoot');
-    if (applyDates && (!shoot || !getStepRanges(shoot).length)) {
+    if (applyDates && (!shoot || (!shoot.skipped && !getStepRanges(shoot).length))) {
       if (!changeSchedule(t, () => {
         const target = shoot || stepsFromCanbox([]).find(s => s.key === 'shoot');
         if (!shoot) t.productionSteps.push(target);
-        PocketSchedule.setRanges(target, shootSegments);
+        PocketSchedule.setPlannedRanges(target, shootSegments);
       }, { source: 'canbox', action: 'bindDates' }, false)) return;
     }
 
-    t.canboxImport = { source: 'canbox', shootStart, shootEnd, dates: p.dates, shootSegments, location: p.location, type: p.type, laodao: p.laodao, director: p.director, photographer: p.photographer, production: p.production, rd: p.rd, operational: p.operational, audio: p.audio, business: p.business, isAdvertiser: p.isAdvertiser, advertiserNo: p.advertiserNo, orientations: p.orientations };
+    t.canboxImport = canboxBindingMetadata(p, shootSegments, t.canboxImport);
     markUpdated(t); saveData(); closeCanboxImport();
-    logAction('canbox.bind', t.id, { name: p.name, shootStart, shootEnd });
+    logAction('canbox.bind', t.id, { name: p.name, shootStart: t.canboxImport.shootStart, shootEnd: t.canboxImport.shootEnd });
     renderAll();
   }
 
@@ -2822,28 +2823,52 @@
     renderAll();
   }
 
-  // ── 导出通告单图片 ──
-  async function exportCalendarImage() {
-    const topic = appState.topics.find(t => t.id === selectedTopicId);
-    if (!topic) return;
+  const NOTICE_DAY_HEIGHT = 64;
+  const NOTICE_CANVAS_MAX_SIDE = 32767;
 
-    const cb = topic.canboxImport || {};
-    const steps = getActiveSteps(topic);
-    const notes = topic.notes || {};
-    const pubDate = topic.publishDate || '';
-
-    // 计算日期范围
-    let minDate = pubDate, maxDate = pubDate;
-    steps.forEach(s => {
-      if (s.startDate < minDate) minDate = s.startDate;
-      if ((s.endDate || s.startDate) > maxDate) maxDate = s.endDate || s.startDate;
+  // One model supplies both the notice's summary and each calendar cell.
+  function noticeDatePlan(topic) {
+    const steps = topic.productionSteps || [];
+    const publish = steps.find(step => step.key === 'publish');
+    const legacyPublishDate = PocketSchedule.validDate(topic.publishDate) ? topic.publishDate : '';
+    const pubDate = publish ? getStepRanges(publish)[0]?.start || '' : legacyPublishDate;
+    const entries = steps.flatMap(step => {
+      const ranges = getStepRanges(step);
+      const original = PocketWorkflow.exceptionKinds.includes(step.exception?.kind);
+      return ranges.map((range, index) => ({
+        start: range.start, end: range.end, original,
+        label: (step.name || step.key) + (ranges.length > 1 ? ' · 第 ' + (index + 1) + ' 段' : ''),
+        color: /^#[a-f0-9]{6}$/i.test(step.color) ? step.color : '#B37D56'
+      }));
     });
-    Object.keys(notes).forEach(d => { if (d > maxDate) maxDate = d; });
+    if (pubDate && !publish) entries.push({ start: pubDate, end: pubDate, label: '发布', original: false, color: '#B37D56' });
+    const notes = Object.fromEntries(Object.entries(topic.notes || {}).filter(([date, note]) =>
+      PocketSchedule.validDate(date) && typeof note === 'string' && note.trim()
+    ));
+    const monthIndex = date => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7)) - 1;
+    const monthSet = new Set(Object.keys(notes).map(monthIndex));
+    // At least four weeks per month. Beyond this point the PNG would need to shrink below 1×.
+    const maxMonths = Math.floor(NOTICE_CANVAS_MAX_SIDE / (4 * NOTICE_DAY_HEIGHT));
+    function checkMonthCount() {
+      if (monthSet.size > maxMonths) throw new Error('通告超出 PNG 可容纳的日历范围，请使用 TML 导出');
+    }
+    checkMonthCount();
+    for (const { start, end } of entries) {
+      const last = monthIndex(end);
+      for (let month = monthIndex(start); month <= last; month++) {
+        monthSet.add(month);
+        checkMonthCount();
+      }
+    }
+    const months = [...monthSet].sort((a, b) => a - b).map(month =>
+      String(Math.floor(month / 12)).padStart(4, '0') + '-' + String(month % 12 + 1).padStart(2, '0')
+    );
+    return { entries, notes, months, pubDate };
+  }
 
-    // 创建导出容器
-    const container = document.createElement('div');
-    container.style.cssText = 'position:fixed;left:-9999px;top:0;width:820px;background:#FAF7F2;padding:36px 40px;font-family:Inter,-apple-system,sans-serif;color:#4A3C31;box-sizing:border-box';
-    document.body.appendChild(container);
+  // ── 导出通告单图片 ──
+  function noticeSheetHtml(topic, { entries, notes, months, pubDate } = noticeDatePlan(topic)) {
+    const cb = topic.canboxImport || {};
 
     // ── 头部：标题 + 发布日期 ──
     let html = `<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px">`;
@@ -2867,9 +2892,15 @@
     if (cb.operational) infoItems.push(['运营', cb.operational]);
     if (cb.laodao) infoItems.push(['老刀出镜', '是']);
     if (cb.advertiserNo) infoItems.push(['广告商单', cb.advertiserNo]);
-    if (cb.shootStart && cb.shootEnd) {
-      const cbSegments = cb.shootSegments || cb.segments;
-      infoItems.push(['拍摄段', cbSegments?.length ? cbSegments.map(s => s.start === s.end ? s.start : `${s.start} ~ ${s.end}`).join('，') : `${cb.shootStart} ~ ${cb.shootEnd}`]);
+    const sourceSegments = cb.shootSegments || cb.segments;
+    const sourceRanges = Array.isArray(sourceSegments) ? getStepRanges({ key: 'shoot', segments: sourceSegments.filter(Boolean) }) : [];
+    const sourceDates = Array.isArray(cb.dates) ? cb.dates.filter(PocketSchedule.validDate) : [];
+    if (sourceRanges.length) {
+      infoItems.push(['来源拍摄段', PocketWorkflow.rangeText(sourceRanges)]);
+    } else if (sourceDates.length) {
+      infoItems.push(['来源拍摄日', [...new Set(sourceDates)].sort().join('，')]);
+    } else if (PocketSchedule.validDate(cb.shootStart) && PocketSchedule.validDate(cb.shootEnd) && cb.shootStart <= cb.shootEnd) {
+      infoItems.push(['来源日期范围', PocketWorkflow.rangeText([{ start: cb.shootStart, end: cb.shootEnd }])]);
     }
 
     if (infoItems.length) {
@@ -2879,144 +2910,163 @@
         const left = infoItems[i];
         const right = infoItems[i + half];
         html += `<div style="display:flex">`;
-        html += `<div style="width:50%;display:flex"><span style="color:#A3968C;width:60px;flex-shrink:0">${left[0]}</span><span style="font-weight:500">${escapeHtml(left[1])}</span></div>`;
+        html += `<div style="width:50%;display:flex"><span style="color:#A3968C;width:85px;flex-shrink:0">${left[0]}</span><span style="font-weight:500;min-width:0;overflow-wrap:break-word">${escapeHtml(left[1])}</span></div>`;
         if (right) {
-          html += `<div style="width:50%;display:flex"><span style="color:#A3968C;width:60px;flex-shrink:0">${right[0]}</span><span style="font-weight:500">${escapeHtml(right[1])}</span></div>`;
+          html += `<div style="width:50%;display:flex"><span style="color:#A3968C;width:85px;flex-shrink:0">${right[0]}</span><span style="font-weight:500;min-width:0;overflow-wrap:break-word">${escapeHtml(right[1])}</span></div>`;
         }
         html += `</div>`;
       }
       html += `</div>`;
     }
 
-    // ── 工序时间轴（纯文字）──
-    html += `<div style="margin-bottom:20px;font-size:12px;color:#6B5B50">`;
-    html += steps.map(s => {
-      const range = s.startDate === (s.endDate || s.startDate) ? shortDate(s.startDate) : `${shortDate(s.startDate)}~${shortDate(s.endDate || s.startDate)}`;
-      return `${escapeHtml(s.name)} ${range}`;
-    }).join(' · ');
-    html += `</div>`;
+    if (entries.length) {
+      html += `<div style="margin-bottom:20px;font-size:12px;color:#6B5B50">${entries.map(entry =>
+        `<div>${escapeHtml(entry.label)} · ${entry.original ? '原计划 ' : ''}${PocketWorkflow.rangeText([entry])}</div>`
+      ).join('')}</div>`;
+    }
+    if (!months.length) return html + '<p style="color:#6B5B50;font-size:13px">暂无日期安排</p>';
 
-    // ── 日历网格容器 ──
-    html += `<div id="export-cal-grid"></div>`;
-
-    container.innerHTML = html;
-
-    // ── 生成多月日历（固定单元格大小）──
-    const calGrid = container.querySelector('#export-cal-grid');
-    const startDate = new Date(minDate + 'T00:00:00');
-    const endDate = new Date(maxDate + 'T00:00:00');
-    let curMonth = startDate.getMonth();
-    let curYear = startDate.getFullYear();
     const CELL = 100;
-    const CELL_H = 64;
     const CELL_PAD = 5;
 
-    while (curYear < endDate.getFullYear() || (curYear === endDate.getFullYear() && curMonth <= endDate.getMonth())) {
-      const monthDiv = document.createElement('div');
-      monthDiv.style.marginBottom = '16px';
-      let mh = `<div style="font-size:14px;font-weight:600;margin-bottom:6px">${curYear}年${curMonth+1}月</div>`;
+    for (const month of months) {
+      const [year, monthNo] = month.split('-').map(Number);
+      let mh = `<section style="margin-bottom:16px"><div style="font-size:14px;font-weight:600;margin-bottom:6px">${year}年${monthNo}月</div>`;
       mh += `<table style="width:${CELL*7}px;border-collapse:collapse;font-size:11px;table-layout:fixed">`;
       mh += '<thead><tr>';
       ['一','二','三','四','五','六','日'].forEach(d => mh += `<th style="padding:4px 0;border-bottom:1px solid #D5D0C6;color:#A3968C;font-weight:normal;width:${CELL}px;height:24px">${d}</th>`);
       mh += '</tr></thead><tbody>';
 
-      const first = new Date(curYear, curMonth, 1);
-      const last = new Date(curYear, curMonth + 1, 0);
-      const pad = (first.getDay() + 6) % 7;
+      const first = new Date(month + '-01T00:00:00Z');
+      const last = new Date(first);
+      last.setUTCMonth(last.getUTCMonth() + 1, 0);
+      const days = last.getUTCDate();
+      const pad = (first.getUTCDay() + 6) % 7;
       let cd = 1;
       for (let r = 0; r < 6; r++) {
         mh += '<tr>';
         for (let c = 0; c < 7; c++) {
-          if ((r === 0 && c < pad) || cd > last.getDate()) {
-            mh += `<td style="padding:${CELL_PAD}px;border:1px solid #F0EDE6;width:${CELL}px;height:${CELL_H}px;vertical-align:top;box-sizing:border-box"></td>`;
+          if ((r === 0 && c < pad) || cd > days) {
+            mh += `<td style="padding:${CELL_PAD}px;border:1px solid #F0EDE6;width:${CELL}px;height:${NOTICE_DAY_HEIGHT}px;vertical-align:top;box-sizing:border-box"></td>`;
           } else {
-            const ds = `${curYear}-${String(curMonth+1).padStart(2,'0')}-${String(cd).padStart(2,'0')}`;
-            const dsSteps = steps.filter(s => getStepRanges(s).some(r => ds >= r.start && ds <= r.end));
+            const ds = month + '-' + String(cd).padStart(2, '0');
+            const dsSteps = entries.filter(entry => ds >= entry.start && ds <= entry.end);
             const dsNote = notes[ds];
-            mh += `<td style="padding:${CELL_PAD}px;border:1px solid #F0EDE6;width:${CELL}px;height:${CELL_H}px;vertical-align:top;box-sizing:border-box">`;
+            mh += `<td data-notice-date="${ds}" style="padding:${CELL_PAD}px;border:1px solid #F0EDE6;width:${CELL}px;height:${NOTICE_DAY_HEIGHT}px;vertical-align:top;box-sizing:border-box">`;
             mh += `<div style="font-size:11px;color:#4A3C31;margin-bottom:2px;line-height:14px">${cd}</div>`;
-            dsSteps.forEach(s => {
-              const bg = s.color + '33';
-              mh += `<div class="cal-tag" style="font-size:10px;font-weight:600;color:#4A3C31;background:${bg};padding:2px 4px;margin-bottom:1px;border-radius:2px;line-height:14px">${escapeHtml(s.name)}</div>`;
+            dsSteps.forEach(entry => {
+              mh += `<div style="font-size:10px;font-weight:600;color:#4A3C31;background:${entry.color}33;padding:2px 4px;margin-bottom:1px;border-radius:2px;line-height:14px;overflow-wrap:break-word">${escapeHtml(entry.label)}${entry.original ? '（原计划）' : ''}</div>`;
             });
-            if (dsNote) mh += `<div style="font-size:9px;font-weight:600;color:#7B6B5A;background:#FFF3CD;padding:2px 4px;margin-bottom:1px;border-radius:2px;line-height:14px">${escapeHtml(dsNote)}</div>`;
+            if (dsNote) mh += `<div style="font-size:10px;font-weight:600;color:#7B6B5A;background:#FFF3CD;padding:2px 4px;margin-bottom:1px;border-radius:2px;line-height:14px;white-space:pre-wrap;overflow-wrap:break-word">${escapeHtml(dsNote)}</div>`;
             mh += '</td>';
             cd++;
           }
         }
         mh += '</tr>';
-        if (cd > last.getDate()) break;
+        if (cd > days) break;
       }
-      mh += '</tbody></table>';
-      monthDiv.innerHTML = mh;
-      calGrid.appendChild(monthDiv);
-      curMonth++;
-      if (curMonth > 11) { curMonth = 0; curYear++; }
+      html += mh + '</tbody></table></section>';
     }
+    return html;
+  }
 
-    // ── 用 html2canvas 导出，在新窗口打开 ──
+  async function exportCalendarImage() {
+    const topic = appState.topics.find(t => t.id === selectedTopicId);
+    if (!topic) return;
     if (typeof html2canvas === 'undefined') {
-      alert('导出组件未加载，请检查网络连接后刷新页面重试');
-      document.body.removeChild(container);
+      showToast('导出组件未加载，请刷新页面后重试', 'warn');
       return;
     }
+    let container, previewWindow;
     try {
+      const html = noticeSheetHtml(topic);
+      previewWindow = window.open('', '_blank');
+      if (previewWindow) {
+        previewWindow.opener = null;
+        previewWindow.document.body.textContent = '正在生成通告单…';
+      }
+      container = document.createElement('div');
+      container.style.cssText = 'position:fixed;left:-9999px;top:0;width:820px;background:#FAF7F2;padding:36px 40px;font-family:Inter,-apple-system,sans-serif;color:#4A3C31;box-sizing:border-box';
+      container.innerHTML = html;
+      document.body.appendChild(container);
+      const { offsetWidth: width, offsetHeight: height } = container;
+      const scale = Math.min(2, NOTICE_CANVAS_MAX_SIDE / Math.max(width, height), Math.sqrt(12_000_000 / (width * height)));
       const canvas = await html2canvas(container, {
-        scale: 2,
+        scale,
         useCORS: true,
-        backgroundColor: '#FAF7F2',
-        onclone: (clonedDoc) => {
-          clonedDoc.querySelectorAll('.cal-tag').forEach(tag => {
-            tag.style.overflow = 'visible';
-            tag.style.lineHeight = '1';
-            tag.style.height = 'auto';
-            tag.style.paddingBottom = '3px';
-          });
-        }
+        backgroundColor: '#FAF7F2'
       });
       const dataUrl = canvas.toDataURL('image/png');
-      const win = window.open('');
-      if (win) {
-        win.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(topic.title)}_通告单</title><style>body{margin:0;display:flex;justify-content:center;align-items:flex-start;min-height:100vh;background:#f5f2ed;padding:20px}img{max-width:100%;height:auto;box-shadow:0 2px 12px rgba(0,0,0,0.1)}</style></head><body><img src="${dataUrl}" alt="通告单"></body></html>`);
-        win.document.close();
+      if (dataUrl === 'data:,') throw new Error('图片尺寸超过浏览器限制');
+      const title = (topic.title || '项目') + ' · 通告单';
+      const filename = String(topic.title || '项目').replace(/[\\/:*?"<>|]/g, '-') + '_通告单.png';
+      const opened = previewWindow && !previewWindow.closed;
+      const doc = opened ? previewWindow.document : document;
+      const preview = opened ? doc.body : workflowDialog('notice-image-preview');
+      if (opened) {
+        doc.title = title;
+        preview.style.cssText = 'background:#f5f2ed;padding:16px;text-align:center';
       }
-    } catch (e) {
-      alert('导出失败: ' + e.message);
+      const download = doc.createElement('a');
+      download.href = dataUrl;
+      download.download = filename;
+      download.textContent = '下载通告单 PNG';
+      const image = doc.createElement('img');
+      image.src = dataUrl;
+      image.alt = title;
+      image.style.cssText = 'display:block;max-width:100%;height:auto;margin:12px auto';
+      preview.replaceChildren(download, image);
+      if (!opened) {
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'editor-button';
+        close.textContent = '关闭';
+        close.addEventListener('click', () => preview.close());
+        preview.prepend(close);
+        if (!preview.open) preview.showModal();
+      }
+    } catch (error) {
+      if (previewWindow && !previewWindow.closed) previewWindow.close();
+      showToast('导出失败：' + error.message, 'warn');
+    } finally {
+      container?.remove();
     }
-    document.body.removeChild(container);
   }
 
   // ── 导出 TML 文本 (R01) ──
+  function tmlScheduleLines(topic, showStatus = false) {
+    const notes = new Map(Object.entries(topic.notes || {}).filter(([date, text]) => PocketSchedule.validDate(date) && text).sort());
+    const lines = [];
+    const noteLines = (prefix, text) => {
+      const [first, ...rest] = String(text).split(/\r?\n/);
+      lines.push(prefix + first);
+      for (const line of rest) lines.push('  | ' + line);
+    };
+    for (const step of getActiveSteps(topic)) {
+      const ranges = getStepRanges(step);
+      const status = showStatus && step.done ? ' ✓' : '';
+      for (const [index, {start, end}] of ranges.entries()) {
+        const segment = ranges.length > 1 ? ' ' + (index + 1) : '';
+        lines.push(step.name + segment + ' ' + (start === end ? start : start + ' ~ ' + end) + status);
+        for (const [date, text] of notes) {
+          if (date < start || date > end) continue;
+          noteLines('  (' + date + ') ', text);
+          notes.delete(date);
+        }
+      }
+    }
+    if (notes.size) {
+      if (lines.length) lines.push('');
+      lines.push('--- 备注 ---');
+      for (const [date, text] of notes) noteLines(date + '  ', text);
+    }
+    return lines;
+  }
+
   function exportTml(topicId) {
     const topic = appState.topics.find(t => t.id === topicId);
     if (!topic) return;
-    const steps = getActiveSteps(topic);
-    const notes = topic.notes || {};
-    const lines = [];
-    const usedDates = new Set();
-
-    steps.forEach(s => {
-      getStepRanges(s).forEach((range, rangeIdx) => {
-        const dateStr = range.start === range.end ? shortDate(range.start) : `${shortDate(range.start)}~${shortDate(range.end)}`;
-        const segmentLabel = getStepRanges(s).length > 1 ? ` ${rangeIdx + 1}` : '';
-        lines.push(`${s.name}${segmentLabel} ${dateStr}`);
-        let d = range.start;
-        while (d <= range.end) {
-          usedDates.add(d);
-          if (notes[d]) String(notes[d]).split('\n').forEach(text => lines.push(`  (${shortDate(d)} ${text})`));
-          d = addDays(d, 1);
-        }
-      });
-    });
-
-    // 附加不属于任何工序的纯备注
-    const pureNotes = Object.entries(notes).filter(([d]) => !usedDates.has(d)).sort(([a], [b]) => a.localeCompare(b));
-    if (pureNotes.length) {
-      lines.push('');
-      pureNotes.forEach(([d, text]) => { lines.push(`${shortDate(d)} ${text}`); });
-    }
-
-    const tmlText = lines.join('\n');
+    const tmlText = tmlScheduleLines(topic).join('\n');
     const modal = document.getElementById('tml-modal');
     const input = document.getElementById('tml-input');
     const preview = document.getElementById('tml-preview');
@@ -3031,8 +3081,6 @@
   function copyTml(topicId) {
     const topic = appState.topics.find(t => t.id === topicId);
     if (!topic) return;
-    const steps = getActiveSteps(topic);
-    const notes = topic.notes || {};
     const lines = [];
 
     // 项目头信息
@@ -3060,28 +3108,7 @@
     lines.push('');
     lines.push('--- 制作流程 ---');
 
-    // 工序（含完成状态）
-    steps.forEach(s => {
-      const ranges = getStepRanges(s);
-      const status = s.done ? ' ✓' : '';
-      if (!ranges.length) lines.push(`${s.name}  未安排${status}`);
-      ranges.forEach((range, idx) => {
-        const dateStr = range.start === range.end ? range.start : `${range.start} ~ ${range.end}`;
-        lines.push(`${s.name}${ranges.length > 1 ? ` ${idx + 1}` : ''}  ${dateStr}${status}`);
-      });
-    });
-
-    // 备注
-    const noteEntries = Object.entries(notes).sort();
-    if (noteEntries.length) {
-      lines.push('');
-      lines.push('--- 备注 ---');
-      noteEntries.forEach(([date, text]) => {
-        lines.push(`${date}  ${text}`);
-      });
-    }
-
-    const text = lines.join('\n');
+    const text = [...lines, ...tmlScheduleLines(topic, true)].join('\n');
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(() => showToast('已复制 TML 到剪贴板', 'success')).catch(() => fallbackCopy(text));
     } else {
@@ -3174,158 +3201,157 @@
   // TML 备注识别关键词（匹配到这些词的内容自动归为备注，不作为工序）
   const TML_NOTE_KEYWORDS = ['探店清单', '文案', '选题', '大纲', '封面', '调色', '字幕', 'vo', '配音', '混音', '素材', '转场', '特效', '审片', '修改', '反馈', '确认', '沟通', '对脚本', '堪景', '置景', '道具', '造型', '妆发', '收音']
 
-  function parseTmlDate(dateStr, currentYear) {
-    // 处理各种日期格式: 7.15, 7/15, 7月15日
-    const cleaned = dateStr.replace(/月/g, '.').replace(/日/g, '').replace(/\//g, '.').trim();
-    const parts = cleaned.split('.');
-    if (parts.length < 2) return null;
-    const month = parseInt(parts[0]);
-    const day = parseInt(parts[1]);
-    if (isNaN(month) || isNaN(day) || month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const year = currentYear;
-    // 校验日期真实存在（拒绝如 2月30日 之类的非法日期）
-    const dt = new Date(year, month - 1, day);
-    if (dt.getFullYear() !== year || dt.getMonth() !== month - 1 || dt.getDate() !== day) return null;
-    return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const TML_DATE = '(?:\\d{4}-\\d{2}-\\d{2}|\\d{1,2}(?:[./]\\d{1,2}|月\\d{1,2}日?))';
+  const TML_RANGE = TML_DATE + '\\s*[-–—~～至]\\s*(?:' + TML_DATE + '|\\d{1,2}日?)';
+  const TML_PLAN_DATE = '(' + TML_RANGE + '|' + TML_DATE + ')';
+  const tmlRangePattern = new RegExp('^(' + TML_DATE + ')\\s*[-–—~～至]\\s*(' + TML_DATE + '|\\d{1,2}日?)$');
+  const tmlNamedDate = new RegExp('^(.+?)\\s+' + TML_PLAN_DATE + '(?:\\s+[✓✔])?(?:\\s+[（(](.*)[）)])?$');
+  const tmlNamedWithRemark = new RegExp('^(.+?)\\s+' + TML_PLAN_DATE + '\\s+([^\\s\\-–—~～至].*)$');
+  const tmlDateFirst = new RegExp('^(' + TML_DATE + ')(?: {2}|\\s)(.*)$');
+  const tmlDatedNote = new RegExp('^[（(](' + TML_DATE + ')[）)](?: |\\s)(.*)$');
+
+  function parseTmlDate(text, year) {
+    const value = text.trim();
+    if (PocketSchedule.validDate(value)) return value;
+    const match = value.match(/^(\d{1,2})(?:[./](\d{1,2})|月(\d{1,2})日?)$/);
+    if (!match) return null;
+    const date = String(year).padStart(4, '0') + '-' + match[1].padStart(2, '0') + '-' + (match[2] || match[3]).padStart(2, '0');
+    return PocketSchedule.validDate(date) ? date : null;
   }
 
-  function parseTmlRange(rangeStr, currentYear) {
-    // 处理日期范围: 7.23-30, 7.14–17, 7.28-8.3, 12.28-1.3, 7.28~8.3
-    const sep = ['–', '~', '-'].find(s => rangeStr.includes(s));
-    if (!sep) return null;
-    const parts = rangeStr.split(sep);
-    if (parts.length !== 2) return null;
+  function parseTmlRange(text, year) {
+    const match = text.trim().match(tmlRangePattern);
+    if (!match) return null;
+    const start = parseTmlDate(match[1], year);
+    if (!start) return null;
+    const startYear = Number(start.slice(0, 4));
+    const endPart = match[2];
+    const abbreviatedDay = endPart.match(/^(\d{1,2})日?$/);
+    let end = abbreviatedDay
+      ? parseTmlDate(start.slice(5, 7) + '.' + abbreviatedDay[1], startYear)
+      : parseTmlDate(endPart, startYear);
+    const endMonth = endPart.match(/^(\d{1,2})[./月]/);
+    if (endMonth && Number(endMonth[1]) < Number(start.slice(5, 7))) end = parseTmlDate(endPart, startYear + 1);
+    return end && start <= end ? { start, end } : null;
+  }
 
-    const startPart = parts[0].trim();
-    const endPart = parts[1].trim();
+  function tmlStepKey(name, defs) {
+    const lower = name.toLowerCase();
+    const exact = defs.find(step => step.name.toLowerCase() === lower);
+    if (exact) return exact.key;
+    const withoutSegment = lower.replace(/\s+\d+$/, '');
+    if (withoutSegment !== lower && defs.some(step => step.key === 'shoot' && step.name.toLowerCase() === withoutSegment)) return 'shoot';
+    if (TML_NOTE_KEYWORDS.some(word => lower.includes(word))) return null;
+    return TML_STEP_MAP.find(mapping => mapping.keys.some(alias => lower.includes(alias)))?.stepKey;
+  }
 
-    // 起始日期（年份用启发式推断）
-    const startDate = parseTmlDate(startPart, currentYear);
-    if (!startDate) return null;
-    const startYear = parseInt(startDate.slice(0, 4));
-    const startMonth = parseInt(startDate.slice(5, 7));
-    const startDay = parseInt(startDate.slice(8, 10));
-
-    // 结束日期：可能是简写（只有日）或完整（月.日）
-    let endMonth, endDay;
-    if (endPart.includes('.') || endPart.includes('/') || endPart.includes('月')) {
-      const cleaned = endPart.replace(/月/g, '.').replace(/日/g, '').replace(/\//g, '.').trim();
-      const ep = cleaned.split('.');
-      if (ep.length < 2) return null;
-      endMonth = parseInt(ep[0]);
-      endDay = parseInt(ep[1]);
-    } else {
-      // 简写：继承起始月份
-      endMonth = startMonth;
-      endDay = parseInt(endPart);
+  function parseTmlText(input, topic, year) {
+    const defs = [...(topic?.productionSteps || []), ...getStepDefs()];
+    const steps = Object.create(null), notes = Object.create(null), warnings = [];
+    const lines = input.split(/\r?\n/);
+    let anchor = null, pending = null, notesSection = false, blankLines = 0;
+    let inHeader = lines[0]?.trim().startsWith('【') && lines.some(line => /^-{3}\s*制作流程\s*-{3}$/.test(line.trim()));
+    function finishNote() {
+      if (!pending) return;
+      const text = pending.lines.join('\n');
+      const dated = notes[pending.date] ||= [];
+      if (text && !dated.includes(text)) dated.push(text);
+      pending = null;
     }
-    if (isNaN(endMonth) || isNaN(endDay) || endMonth < 1 || endMonth > 12 || endDay < 1 || endDay > 31) return null;
-
-    // 结束日期相对起始日期推断年份，正确处理跨年/跨月
-    let endYear = startYear;
-    if (endMonth < startMonth) {
-      // 结束月份早于起始月份 → 跨年（如 12.28-1.3）
-      endYear = startYear + 1;
-    } else if (endMonth === startMonth && endDay < startDay) {
-      return null;
+    function appendNote(date, text, connected = false) {
+      if (!connected || pending?.date !== date) finishNote();
+      if (!pending) pending = { date, lines: [] };
+      pending.lines.push(text);
     }
-    const dt = new Date(endYear, endMonth - 1, endDay);
-    if (dt.getFullYear() !== endYear || dt.getMonth() !== endMonth - 1 || dt.getDate() !== endDay) return null;
+    function noteDate(value) {
+      if (!anchor || /^\d{4}-/.test(value)) return parseTmlDate(value, year);
+      const firstYear = Number(anchor.start.slice(0, 4)), lastYear = Number(anchor.end.slice(0, 4));
+      const first = parseTmlDate(value, firstYear);
+      const last = parseTmlDate(value, lastYear);
+      if (last && last >= anchor.start && last <= anchor.end) return last;
+      return first;
+    }
 
-    const endDate = `${endYear}-${String(endMonth).padStart(2, '0')}-${String(endDay).padStart(2, '0')}`;
-    if (endDate < startDate) return null;
-    return { start: startDate, end: endDate };
+    for (const [index, original] of lines.entries()) {
+      const line = original.trim();
+      if (/^-{3}\s*(制作流程|备注)\s*-{3}$/.test(line)) {
+        finishNote();
+        notesSection = line.includes('备注');
+        inHeader = false;
+        anchor = null;
+        blankLines = 0;
+        continue;
+      }
+      if (inHeader || /^【.*】$/.test(line)) continue;
+      if (original.startsWith('  | ') && pending) {
+        pending.lines.push(original.slice(4));
+        continue;
+      }
+      if (!line) {
+        if (notesSection && pending) blankLines++;
+        continue;
+      }
+
+      const explicitNote = original.trimStart().match(tmlDatedNote);
+      const parenthesized = line.match(/^[（(](.*)[）)]$/);
+      const standalone = original.trimStart().match(tmlDateFirst);
+      if (explicitNote || standalone || (parenthesized && anchor)) {
+        const dated = explicitNote || standalone || parenthesized[1].match(tmlDateFirst);
+        const date = dated
+          ? (standalone ? parseTmlDate(dated[1], year) : noteDate(dated[1]))
+          : anchor.start;
+        if (!date) warnings.push('第' + (index + 1) + '行备注日期无效');
+        else {
+          appendNote(date, dated ? dated[2] : parenthesized[1], !explicitNote && !standalone);
+          if (standalone) anchor = { start: date, end: date };
+        }
+        blankLines = 0;
+        continue;
+      }
+      if (notesSection && pending) {
+        for (let i = 0; i < blankLines; i++) pending.lines.push('');
+        pending.lines.push(original);
+        blankLines = 0;
+        continue;
+      }
+      finishNote();
+      if (/\s+未安排(?:\s+[✓✔])?$/.test(line)) continue;
+      const named = line.match(tmlNamedDate) || line.match(tmlNamedWithRemark);
+      const single = named && parseTmlDate(named[2], year);
+      const range = named && (single ? {start: single, end: single} : parseTmlRange(named[2], year));
+      if (!range) {
+        warnings.push('第' + (index + 1) + '行无法识别日期：' + line);
+        anchor = null;
+        continue;
+      }
+      anchor = range;
+      const name = named[1], key = tmlStepKey(name, defs);
+      if (!key) appendNote(range.start, name);
+      else if (key === 'publish' && range.start !== range.end) warnings.push('第' + (index + 1) + '行发布节点只能选择一天');
+      else if (key === 'shoot') {
+        const segments = steps.shoot?.segments || [];
+        if (!segments.some(item => item.start === range.start && item.end === range.end)) segments.push(range);
+        segments.sort((a, b) => a.start.localeCompare(b.start));
+        steps.shoot = { startDate: segments[0].start, endDate: segments.at(-1).end, segments, name };
+      } else steps[key] = { startDate: range.start, endDate: range.end, name };
+      if (named[3]) appendNote(range.start, named[3], true);
+    }
+    finishNote();
+    return { steps, notes, warnings };
   }
 
   function parseTml() {
-    const input = document.getElementById('tml-input').value.trim();
-    if (!input) { alert('请粘贴 TML 文本'); return; }
-
-    const currentYear = Number(document.getElementById('tml-year').value) || new Date().getFullYear();
-    const lines = input.split('\n').map(l => l.trim()).filter(l => l.length > 0);
-
-    const steps = {};  // stepKey → { startDate, endDate }
-    const notes = {};  // date → [text]
-    const warnings = [];
-    let lastDate = null;
-
-    lines.forEach((line, lineIdx) => {
-      // 跳过纯括号行（追加到上一个日期）
-      const parenMatch = line.match(/^[（(](.+)[）)]$/);
-      if (parenMatch && lastDate) {
-        const datedNote = parenMatch[1].match(/^(\d{1,2}[.\/]\d{1,2})\s+(.+)$/);
-        const noteDate = datedNote ? (parseTmlDate(datedNote[1], currentYear) || lastDate) : lastDate;
-        if (!notes[noteDate]) notes[noteDate] = [];
-        notes[noteDate].push(datedNote ? datedNote[2] : parenMatch[1]);
-        return;
-      }
-
-      // 纯备注支持“日期 内容”格式（与导出格式一致）
-      const dateFirstNote = line.match(/^(\d{1,2}[.\/]\d{1,2})\s+(.+)$/);
-      if (dateFirstNote) {
-        const noteDate = parseTmlDate(dateFirstNote[1], currentYear);
-        if (noteDate) {
-          if (!notes[noteDate]) notes[noteDate] = [];
-          notes[noteDate].push(dateFirstNote[2]);
-          lastDate = noteDate;
-          return;
-        }
-      }
-
-      // 尝试匹配: 工序名 + 日期
-      // 正则: 匹配开头的文字部分 + 后面的日期部分
-      const lineMatch = line.match(/^(.+?)\s+(\d{1,2}[\./月][\d]{1,2}(?:\s*[-–~]\s*\d{1,2}(?:[\./月]\d{1,2})?)?)/);
-      if (!lineMatch) {
-        warnings.push(`第${lineIdx + 1}行无法识别: "${line}"`);
-        return;
-      }
-
-      const namePart = lineMatch[1].trim();
-      const datePart = lineMatch[2].trim();
-
-      // 匹配标准工序
-      const nameLower = namePart.toLowerCase();
-      const namedStep = appState.topics.find(t => t.id === tmlTopicId)?.productionSteps.find(s => s.name.toLowerCase() === nameLower);
-      const matched = namedStep ? { stepKey: namedStep.key } : TML_STEP_MAP.find(m => m.keys.some(k => nameLower.includes(k)));
-
-      // 检查是否为备注关键词（优先级高于工序匹配）
-      const isNoteKeyword = !namedStep && TML_NOTE_KEYWORDS.some(k => nameLower.includes(k));
-
-      // 解析日期
-      const isRange = datePart.includes('-') || datePart.includes('–') || datePart.includes('~');
-      let startDate, endDate;
-
-      if (isRange) {
-        const range = parseTmlRange(datePart, currentYear);
-        if (!range) { warnings.push(`第${lineIdx + 1}行日期解析失败: "${datePart}"`); return; }
-        startDate = range.start;
-        endDate = range.end;
-      } else {
-        startDate = parseTmlDate(datePart, currentYear);
-        endDate = startDate;
-        if (!startDate) { warnings.push(`第${lineIdx + 1}行日期解析失败: "${datePart}"`); return; }
-      }
-
-      lastDate = startDate;
-
-      if (matched && !isNoteKeyword) {
-        if (matched.stepKey === 'shoot') {
-          const previous = steps.shoot;
-          const segments = previous?.segments || (previous ? [{ start: previous.startDate, end: previous.endDate }] : []);
-          segments.push({ start: startDate, end: endDate });
-          segments.sort((a, b) => a.start.localeCompare(b.start));
-          steps.shoot = { startDate: segments[0].start, endDate: segments[segments.length - 1].end, segments, name: namePart };
-        } else {
-          steps[matched.stepKey] = { startDate, endDate, name: namePart };
-        }
-      } else {
-        if (!notes[startDate]) notes[startDate] = [];
-        notes[startDate].push(namePart);
-      }
-    });
+    const input = document.getElementById('tml-input').value;
+    if (!input.trim()) { alert('请粘贴 TML 文本'); return; }
+    const yearInput = document.getElementById('tml-year').value;
+    const year = Number(yearInput) || new Date().getFullYear();
+    const topic = appState.topics.find(t => t.id === tmlTopicId);
+    if (!topic) return;
+    const { steps, notes, warnings } = parseTmlText(input, topic, year);
 
     // 生成预览
-    tmlParsed = { steps, notes, selectedNotes: {}, baseline: JSON.stringify(PocketWorkflow.snapshot(appState.topics.find(t=>t.id===tmlTopicId))) };
+    const current = PocketWorkflow.snapshot(topic);
+    tmlParsed = { steps, notes, selectedNotes: {}, input, yearInput, epoch: topic._syncEpoch, baseline: JSON.stringify(current) };
     const preview = document.getElementById('tml-preview');
     preview.classList.remove('hidden');
 
@@ -3335,12 +3361,13 @@
       html += '<div><h5 class="text-xs font-semibold text-coffee mb-1.5">工序</h5><div class="space-y-1">';
       const defs = getStepDefs();
       Object.entries(steps).forEach(([key, s]) => {
-        const def = defs.find(d => d.key === key) || appState.topics.find(t => t.id === tmlTopicId)?.productionSteps.find(s => s.key === key);
-        const color = def ? def.color : '#A3968C';
-        const name = def ? def.name : key;
-        const range = (s.segments || [{ start: s.startDate, end: s.endDate }]).map(r => r.start === r.end ? r.start : `${r.start} ~ ${r.end}`).join('，');
-        const previous = appState.topics.find(t=>t.id===tmlTopicId)?.productionSteps.find(s=>s.key===key);
-        html += `<label class="review-row"><input type="checkbox" checked onchange="tmlParsed.steps['${escapeHtml(key)}'].selected=this.checked"><div><strong>${escapeHtml(name)}</strong><p>当前：${escapeHtml(PocketWorkflow.rangeText(getStepRanges(previous)))}</p><p>应用后：${escapeHtml(range)}</p></div></label>`;
+        const previous = current.find(item => item.key === key);
+        const name = previous?.name || defs.find(d => d.key === key)?.name || s.name;
+        const ranges = s.segments || [{ start: s.startDate, end: s.endDate }];
+        s.selected = !previous?.skipped;
+        const before = PocketWorkflow.plannedRangeText(previous?.ranges || [], previous?.skipped);
+        const after = PocketWorkflow.plannedRangeText(ranges, previous?.skipped);
+        html += `<label class="review-row"><input type="checkbox" ${s.selected?'checked':''} onchange="tmlParsed.steps['${escapeHtml(key)}'].selected=this.checked"><div><strong>${escapeHtml(name)}</strong><p>当前：${escapeHtml(before)}</p><p>应用后：${escapeHtml(after)}</p></div></label>`;
       });
       html += '</div></div>';
     }
@@ -3348,7 +3375,7 @@
     if (Object.keys(notes).length) {
       html += '<div><h5 class="text-xs font-semibold text-coffee mb-1.5">备注</h5><div class="space-y-1">';
       Object.entries(notes).sort().forEach(([date, texts]) => {
-        html += `<label class="review-row"><input type="checkbox" checked onchange="tmlParsed.selectedNotes['${date}']=this.checked"><div><strong>${date} 备注</strong><p>${escapeHtml(texts.join('；'))}</p></div></label>`;
+        html += `<label class="review-row"><input type="checkbox" checked onchange="tmlParsed.selectedNotes['${date}']=this.checked"><div><strong>${date} 备注</strong><p style="white-space:pre-wrap">${escapeHtml(texts.join('\n'))}</p></div></label>`;
       });
       html += '</div></div>';
     }
@@ -3373,28 +3400,38 @@
     if (!tmlParsed || !tmlTopicId) return;
     const topic = appState.topics.find(t => t.id === tmlTopicId); if (!topic) return;
     const parsed = tmlParsed;
-    if (parsed.baseline && parsed.baseline !== JSON.stringify(PocketWorkflow.snapshot(topic))) { showToast('预览后排期已变化，请重新预览', 'warn'); return; }
+    const rawInput = document.getElementById('tml-input').value;
+    if (parsed.input !== undefined && (parsed.input !== rawInput || parsed.yearInput !== document.getElementById('tml-year').value)) {
+      showToast('TML 文本或年份已改变，请重新预览', 'warn');
+      return;
+    }
+    if (_topicConflicts.has(topic.id) || (parsed.baseline &&
+      (parsed.epoch !== topic._syncEpoch || parsed.baseline !== JSON.stringify(PocketWorkflow.snapshot(topic))))) {
+      showToast('预览后排期已变化，请重新预览', 'warn');
+      return;
+    }
+    const selectedSteps = Object.entries(parsed.steps).filter(([,item]) => item.selected !== false);
+    const selectedNotes = Object.entries(parsed.notes).filter(([date]) => parsed.selectedNotes?.[date] !== false);
     const applied = changeSchedule(topic, () => {
-      Object.entries(parsed.steps).filter(([,item])=>item.selected !== false).forEach(([key, item]) => {
+      selectedSteps.forEach(([key, item]) => {
         let step = topic.productionSteps.find(s => s.key === key);
         const def = getStepDefs().find(d => d.key === key) || DEFAULT_STEP_DEFS.find(d => d.key === key);
         if (!step && def) { step = PocketSchedule.blankSteps([def])[0]; topic.productionSteps.push(step); }
         if (!step) return;
-        PocketSchedule.setRanges(step, key === 'publish' ? [{ start: item.startDate, end: item.startDate }]
+        PocketSchedule.setPlannedRanges(step, key === 'publish' ? [{ start: item.startDate, end: item.startDate }]
           : item.segments || [{ start: item.startDate, end: item.endDate }]);
       });
-    }, { source: 'tml', steps: Object.keys(parsed.steps) }, false);
+    }, { source: 'tml', steps: selectedSteps.map(([key]) => key) }, false);
     if (!applied) return;
     topic.notes ||= {};
-    Object.entries(parsed.notes).filter(([date])=>parsed.selectedNotes?.[date] !== false).forEach(([date, texts]) => {
+    selectedNotes.forEach(([date, texts]) => {
       const existing = topic.notes[date] || '';
-      const newNotes = texts.filter(text => !existing.split('；').includes(text)).join('；');
-      if (newNotes) topic.notes[date] = existing ? existing + '；' + newNotes : newNotes;
+      const newNotes = texts.filter(text => !('\n' + existing + '\n').includes('\n' + text + '\n')).join('\n');
+      if (newNotes) topic.notes[date] = existing ? existing + '\n' + newNotes : newNotes;
     });
-    const rawInput = document.getElementById('tml-input').value.trim();
-    if (rawInput) topic.tmlNote = rawInput;
+    if (rawInput.trim()) topic.tmlNote = rawInput;
     markUpdated(topic); saveData(); closeTmlModal();
-    logAction('tml.apply', topic.id, { steps: Object.keys(parsed.steps), notes: Object.keys(parsed.notes) });
+    logAction('tml.apply', topic.id, { steps: selectedSteps.map(([key]) => key), notes: selectedNotes.map(([date]) => date) });
     renderAll();
   }
 
@@ -3512,7 +3549,7 @@
       <button type="button" data-calendar-close class="editor-button">关闭</button>
     </div>
     <form class="px-6 py-5">
-      <p class="mb-4 text-sm text-coffee-light">下载所选日期内未归档项目的制作节点和日期备注。打开 .ics 文件即可导入 Apple 日历等日历应用。</p>
+      <p class="mb-4 text-sm text-coffee-light">下载未归档项目在所选日期内的制作节点和日期备注。暂停、延期和等待反馈的节点先留在 Pocket OS，日期确认后可重新导出。打开 .ics 文件即可导入日历应用。</p>
       <div class="mb-4 flex flex-wrap gap-4">
         <label class="text-sm">开始日期 <input name="from" type="date" class="date-input" required></label>
         <label class="text-sm">结束日期 <input name="to" type="date" class="date-input" required></label>

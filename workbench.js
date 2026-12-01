@@ -90,7 +90,7 @@ function workflowHistoryHtml(t) {
       <span class="accordion-row__meta">最近 ${history.length} 次已保存变更</span>
     </summary>
     <p class="workflow-help">记录从 v1.9.7 开始积累，刷新后保留。恢复前可选择节点；已有节点的名称、完成状态和其他项目字段不会被回退。</p>
-    ${history.map(h=>`<div class="history-entry"><time>${escapeHtml(new Date(h.at).toLocaleString('zh-CN'))}</time>${(h.changes||[]).map(c=>`<p><strong>${escapeHtml(c.name)}</strong>：${c.added?'新增节点 · ':c.removed?'删除节点 · ':''}${escapeHtml(PocketWorkflow.rangeText(c.before))} → ${escapeHtml(PocketWorkflow.rangeText(c.after))}</p>`).join('')}<button class="editor-button" onclick="previewHistory('${t.id}','${h.id}')">预览恢复修改前</button></div>`).join('')||'<p class="workflow-help">暂无记录；下次保存排期变化后会出现在这里。</p>'}
+    ${history.map(h=>`<div class="history-entry"><time>${escapeHtml(new Date(h.at).toLocaleString('zh-CN'))}</time>${(h.changes||[]).map(c=>`<p><strong>${escapeHtml(c.name)}</strong>：${c.added?'新增节点 · ':c.removed?'删除节点 · ':''}${escapeHtml(PocketWorkflow.plannedRangeText(c.before,c.beforeSkipped))} → ${escapeHtml(PocketWorkflow.plannedRangeText(c.after,c.afterSkipped))}</p>`).join('')}<button class="editor-button" onclick="previewHistory('${t.id}','${h.id}')">预览恢复修改前</button></div>`).join('')||'<p class="workflow-help">暂无记录；下次保存排期变化后会出现在这里。</p>'}
   </details>
 
   <details class="accordion-row" data-remember>
@@ -119,24 +119,36 @@ function deleteProjectTemplate(id){if(!confirm('删除此模板？已创建的�
 
 let scheduleReview=null;
 function openScheduleReview(topic, incoming, options={}) {
-  const current=PocketWorkflow.snapshot(topic);
-  const rows=Object.entries(incoming).map(([key,item])=>({key,item,current:current.find(s=>s.key===key)}));
-  scheduleReview={topicId:topic.id,baseline:JSON.stringify(current),rows,options};
+  const current = PocketWorkflow.snapshot(topic);
+  const rows = Object.entries(incoming).map(([key, item]) => {
+    const before = current.find(s => s.key === key);
+    if (item === null) return { key, item, current: before };
+    const skipped = item.skipped ?? before?.skipped;
+    const ranges = options.source === 'history' && item.skipped === undefined && skipped && !item.ranges.length
+      ? before.ranges : item.ranges;
+    return { key, item: { ...item, skipped, ranges }, current: before };
+  });
+  scheduleReview={topicId:topic.id,epoch:topic._syncEpoch,baseline:JSON.stringify(current),rows,options};
   let dialog=document.getElementById('schedule-review');
   if(!dialog){dialog=document.createElement('dialog');dialog.id='schedule-review';dialog.className='workflow-review';document.body.appendChild(dialog);}
-  dialog.innerHTML=`<h2>${escapeHtml(options.title||'确认排期变化')}</h2><p class="workflow-help">只应用勾选的节点。未勾选节点及其他日期保持不变。</p>${rows.map((r,i)=>`<label class="review-row"><input type="checkbox" data-review-index="${i}" ${options.unchecked?'':'checked'}><div><strong>${escapeHtml(r.item?.name||r.current?.name||r.key)}</strong><p>当前：${escapeHtml(PocketWorkflow.rangeText(r.current?.ranges||[]))}</p><p>应用后：${r.item===null?'删除该节点':escapeHtml(PocketWorkflow.rangeText(r.item.ranges))}</p></div></label>`).join('')}${!rows.length?'<p class="workflow-help">日期保持不变。</p>':''}<div class="review-actions"><button class="editor-button" onclick="document.getElementById('schedule-review').close()">取消</button><button class="editor-button" onclick="applyScheduleReview()">确认应用所选</button></div>`;
+  const rangeText = step => PocketWorkflow.plannedRangeText(step?.ranges || [], step?.skipped);
+  const rowHtml = rows.map(({key, item, current}, i) => {
+    const checked = !options.unchecked && !(options.source === 'canbox' && current?.skipped);
+    return `<label class="review-row"><input type="checkbox" data-review-index="${i}" ${checked?'checked':''}><div><strong>${escapeHtml(item?.name||current?.name||key)}</strong><p>当前：${escapeHtml(rangeText(current))}</p><p>应用后：${item===null?'删除该节点':escapeHtml(rangeText(item))}</p></div></label>`;
+  }).join('');
+  dialog.innerHTML=`<h2>${escapeHtml(options.title||'确认排期变化')}</h2><p class="workflow-help">只应用勾选的节点。</p>${rowHtml}${!rows.length?'<p class="workflow-help">没有日期需要应用。</p>':''}<div class="review-actions"><button class="editor-button" onclick="document.getElementById('schedule-review').close()">取消</button><button class="editor-button" onclick="applyScheduleReview()">确认应用所选</button></div>`;
   dialog.showModal();
 }
 function applyScheduleReview(){
   const review=scheduleReview,topic=appState.topics.find(t=>t.id===review?.topicId);if(!topic)return;
-  if(JSON.stringify(PocketWorkflow.snapshot(topic))!==review.baseline){showToast('预览后排期已变化，请关闭后重新预览','warn');return;}
+  if(_topicConflicts.has(topic.id)||topic._syncEpoch!==review.epoch||JSON.stringify(PocketWorkflow.snapshot(topic))!==review.baseline){showToast('预览后排期已变化，请关闭后重新预览','warn');return;}
   const selected=[...document.querySelectorAll('[data-review-index]:checked')].map(el=>review.rows[Number(el.dataset.reviewIndex)]);
   if(!selected.length&&!review.options.onApplied){showToast('请至少勾选一个节点','warn');return;}
   const applied=changeSchedule(topic,()=>selected.forEach(({key,item})=>{
     const idx=topic.productionSteps.findIndex(s=>s.key===key);
     if(item===null){if(idx>=0)topic.productionSteps.splice(idx,1);return;}
     let step=topic.productionSteps[idx];if(!step){step=PocketSchedule.blankSteps([{key,name:item.name,color:item.color||'#B8D4E3'}])[0];topic.productionSteps.push(step);}
-    PocketSchedule.setRanges(step,item.ranges);
+    PocketSchedule.setPlannedRanges(step,item.ranges,item.skipped);
   }),{source:review.options.source||'history',steps:selected.map(s=>s.key)});
   if(!applied)return;document.getElementById('schedule-review').close();review.options.onApplied?.();scheduleReview=null;
 }
@@ -144,6 +156,8 @@ function previewHistory(id,historyId){const t=appState.topics.find(t=>t.id===id)
 function previewCanboxBinding(){
   if(canboxSelected.size!==1){showToast('请选择一个通告','warn');return;}
   const p=canboxProjects[[...canboxSelected][0]],t=appState.topics.find(t=>t.id===selectedTopicId);if(!p||!t)return;
+  const bound=PocketCanbox.existingBinding(appState.topics,p,t.id);
+  if(bound){showToast(`通告已关联到「${bound.title}」`,'warn');return;}
   const ranges=p.segments||detectShootSegments(p.dates),shoot=t.productionSteps.find(s=>s.key==='shoot');
   openScheduleReview(t,{shoot:{name:shoot?.name||'拍摄',ranges,color:'#A5C8E1'}},{title:'绑定通告 · 核对拍摄日期',source:'canbox',unchecked:!!getStepRanges(shoot).length,onApplied:()=>bindCanboxSelected(false)});
 }

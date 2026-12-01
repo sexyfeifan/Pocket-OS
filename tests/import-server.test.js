@@ -71,6 +71,60 @@ test('提交与预览都不写项目；相同请求去重，不同正文复用�
   const before=await fs.readdir(path.join(dir,'topics'));await preview(first);
   assert.deepEqual(await fs.readdir(path.join(dir,'topics')),before);
 });
+test('填报字段缺少 ID 或违反已确认映射时，预检和提交返回明确错误', async () => {
+  const p = fixture('mapped-validation');
+  p.source.templateId = 'field_validation';
+  const template = { host: p.source.host, projectKey: p.source.projectKey, workItemType: p.source.workItemType,
+    templateId: p.source.templateId };
+  const path = agentBase + '/imports';
+  const post = body => call(path, { method: 'POST', role: 'agent', key: crypto.randomUUID(), body });
+  const saveMapping = mapping => call(adminBase + '/mappings', { method: 'POST', body: { ...template, mapping } });
+  assert.equal((await saveMapping({ 'field:projectCode': 'confirmed_code', 'field:publishDate': 'field_publish' })).status, 200);
+  delete p.fieldKeys.projectCode;
+  assert.match((await json(await call(path + '/validate', { method: 'POST', role: 'agent', body: p }))).error, /项目号对应的飞书字段 ID/);
+  assert.equal((await post(p)).status, 400);
+
+  p.fieldKeys.projectCode = 'old_code';
+  assert.match((await json(await call(path + '/validate', { method: 'POST', role: 'agent', body: p }))).error, /与已确认的映射 confirmed_code 不一致/);
+  assert.equal((await post(p)).status, 400);
+  p.fieldKeys.projectCode = 'confirmed_code';
+  p.fields.advertising = '无广告';
+  const valid = await json(await call(path + '/validate', { method: 'POST', role: 'agent', body: p }));
+  assert.equal(valid.valid, true);
+  assert.equal(valid.normalizedPayload.fields.advertising, '无广告');
+  assert.equal(valid.normalizedPayload.fields.publishDate, null);
+  const candidate = await json(await post(valid.normalizedPayload), 201);
+  const first = await preview(candidate);
+  assert.equal(first.rows.find(row => row.id === 'field:advertising').incoming, '无广告');
+  assert.equal((await saveMapping({ 'field:projectCode': 'changed_code' })).status, 200);
+  assert.equal((await call(adminBase + '/imports/' + candidate.id + '/apply', { method: 'POST',
+    body: { previewId: first.previewId, selected: ['field:projectCode'], allowMappingChange: true } })).status, 409);
+  const reviewed = await preview(candidate);
+  assert.deepEqual(reviewed.fieldIssues.map(issue => issue.key), ['projectCode']);
+  assert(!reviewed.rows.some(row => row.id === 'field:projectCode'));
+});
+
+test('旧候选缺少来源 ID 时仍可使用可靠字段和日期，也可重复提交同一请求', async () => {
+  const p = fixture('old-inbox'), key = 'old-inbox-idempotency';
+  const submit = body => call(agentBase + '/imports', { method: 'POST', role: 'agent', key, body });
+  const item = await json(await submit(p), 201);
+  const file = path.join(dir, 'integrations', 'feishu', item.id + '.json');
+  const old = JSON.parse(await fs.readFile(file, 'utf8'));
+  delete p.fieldKeys.projectCode;
+  old.payload.fieldKeys.projectCode = '';
+  old.digest = crypto.createHash('sha256').update(JSON.stringify(old.payload)).digest('hex');
+  await fs.writeFile(file, JSON.stringify(old));
+  assert.equal((await json(await submit(p))).repeated, true);
+  const review = await preview(item);
+  assert.deepEqual(review.fieldIssues.map(issue => issue.key), ['projectCode']);
+  assert(!review.rows.some(row => row.id === 'field:projectCode'));
+  const result = await apply(item, review, ['field:advertising', 'step:shoot']);
+  const saved = await topic(result.topicId);
+  assert.equal(saved.projectCode, undefined);
+  assert.equal(saved.feishuBinding.mapping['field:projectCode'], undefined);
+  assert.equal(saved.advertising, '有广告');
+  assert.equal(saved.productionSteps.find(node => node.key === 'shoot').segments.length, 2);
+});
 test('新建由人确认名称，两个并发确认只创建一次，日期与发布一致且状态不伪造',async()=>{
   const item=await submit('create'),p=await preview(item);
   const selected=p.rows.filter(r=>r.selected).map(r=>r.id);
@@ -178,6 +232,8 @@ test('映射管理读取和保存使用同一模板，历史冲突留空直到�
   const {host, projectKey, workItemType} = fixture().source;
   const template = {host, projectKey, workItemType, templateId: 'mapping_history'};
   const query = '/mappings?' + new URLSearchParams(template);
+  const mappingCount = async () => (await json(await call(adminBase + '/mappings'))).mappings
+    .filter(mapping => mapping.templateId === template.templateId).length;
   for (const [id, sourceField] of [['history-one', 'field_code_a'], ['history-two', 'field_code_b']]) {
     const item = await submit(id, payload => {
       payload.source.templateId = template.templateId;
@@ -189,7 +245,7 @@ test('映射管理读取和保存使用同一模板，历史冲突留空直到�
   assert.deepEqual(learn.conflicts, ['field:projectCode']);
   assert.deepEqual(learn.alternatives['field:projectCode'], ['field_code_a', 'field_code_b']);
   assert.deepEqual(learn.mapping, {'field:cooperationPlatforms':'field_partner'});
-  assert.equal((await json(await call(adminBase + '/mappings'))).total, 0);
+  assert.equal(await mappingCount(), 0);
   assert.deepEqual(await json(await call(adminBase + query)), learn);
   assert.deepEqual(await json(await call(agentBase + query, {role:'agent'})), learn);
 
@@ -207,7 +263,7 @@ test('映射管理读取和保存使用同一模板，历史冲突留空直到�
   const saved = await json(await call(adminBase + '/mappings', {method:'POST', body}));
   assert.deepEqual(saved.conflicts, learn.conflicts);
   assert.deepEqual(saved.alternatives, learn.alternatives);
-  assert.equal((await json(await call(adminBase + '/mappings'))).total, 1);
+  assert.equal(await mappingCount(), 1);
   const savedPath = encodeURIComponent(Object.values(template).join('/'));
   assert.deepEqual((await json(await call(adminBase + '/mappings/' + savedPath))).mapping, body.mapping);
 

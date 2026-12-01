@@ -112,7 +112,7 @@ test('日历下载保留全天日期和分段，查看导出只包含制作节�
 
   const raw = await viewer.text();
   const unfolded = raw.replace(/\r\n /g, '');
-  assert.equal((unfolded.match(/^BEGIN:VEVENT$/gm) || []).length, 3);
+  assert.equal((unfolded.match(/^BEGIN:VEVENT$/gm) || []).length, 2);
   assert.match(unfolded, /DTSTART;VALUE=DATE:20261230\r\nDTEND;VALUE=DATE:20270101/);
   assert.match(unfolded, /DTSTART;VALUE=DATE:20270103\r\nDTEND;VALUE=DATE:20270104/);
   assert.match(unfolded, /DTSTAMP:\d{8}T\d{6}Z/);
@@ -128,7 +128,8 @@ test('日历下载保留全天日期和分段，查看导出只包含制作节�
   assert(adminIcs.includes('INTERNAL-NOTE\\n第二行\\n第三行\\n第四行'));
 
   const json = await (await request('/api/calendar/events' + query, 'editor')).json();
-  assert.equal(json.total, 4);
+  assert.equal(json.total, 3);
+  assert.equal(json.events.some(e => e.stepKey === 'feedback'), false);
   assert.equal(json.events.filter(e => e.stepKey === 'shoot').length, 2);
   assert.equal(json.events.find(e => e.stepKey === 'shoot').status, 'COMPLETED');
   assert.equal(json.events.find(e => e.stepKey === 'note').description, topic.notes['2026-12-30']);

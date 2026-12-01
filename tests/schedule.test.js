@@ -37,7 +37,8 @@ function app({ storage = memoryStorage(), session = memoryStorage(), navigation 
     };
   }
   const context = vm.createContext({ console, PocketSchedule: schedule, PocketWorkflow: require('../workflow'),
-    PocketSyncMerge: require('../sync-merge'), PocketDraftStore: require('../draft-store'), structuredClone,
+    PocketSyncMerge: require('../sync-merge'), PocketDraftStore: require('../draft-store'),
+    PocketCanbox: require('../canbox-model'), structuredClone,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, requestAnimationFrame() {},
     document: { addEventListener() {}, removeEventListener() {}, activeElement: null,
       getElementById: element, querySelector: () => element('query'), querySelectorAll: () => [],
@@ -106,6 +107,94 @@ test('工作台色块与概览一致，多段拍摄尚有后续段不误报前�
   a.run("todayStr = () => '2026-09-06'");
   const blocks=JSON.parse(a.run("JSON.stringify(buildMergedBlocks([appState.topics[0].productionSteps[1]],['2026-09-03','2026-09-04','2026-09-05','2026-09-06','2026-09-07','2026-09-08']))"));
   assert.equal(blocks.length,2);assert(blocks.every(b=>!b.conflict));
+});
+
+function noticeCell(html, date) {
+  const cell = html.match(new RegExp('<td data-notice-date="' + date + '"[^>]*>([\\s\\S]*?)</td>'));
+  assert.ok(cell, 'Missing date cell ' + date);
+  return cell[1];
+}
+
+test('通告单未定发布日期也显示早期备注、完整日期及分段拍摄', () => {
+  const a = app();
+  a.run(`appState.topics[0].publishDate = '';
+    appState.topics[0].productionSteps = [
+      {key:'shoot', name:'拍摄', color:'#12AB45', segments:[{start:'2026-12-02',end:'2026-12-03'},{start:'2026-12-07',end:'2026-12-07'}], exception:{kind:'paused'}},
+      {key:'publish', name:'发布', cleared:true},
+      {key:'script', name:'脚本', skipped:true, startDate:'2026-10-01', endDate:'2026-10-01'}
+    ];
+    appState.topics[0].notes = {'2026-11-29':'准备物料 <测试>\\n确认场地', '2026-12-05':'分段间的备注', '2026-13-01':'无效备注'};`);
+  const plan = JSON.parse(a.run('JSON.stringify(noticeDatePlan(appState.topics[0]))'));
+  assert.deepEqual(plan.months, ['2026-11', '2026-12']);
+  assert.equal(plan.pubDate, '');
+  assert.deepEqual(plan.entries.map(e => [e.start, e.end, e.original]), [
+    ['2026-12-02', '2026-12-03', true], ['2026-12-07', '2026-12-07', true]
+  ]);
+  const html = a.run('noticeSheetHtml(appState.topics[0])');
+  assert.match(noticeCell(html, '2026-11-29'), /准备物料 &lt;测试&gt;\n确认场地/);
+  assert.match(noticeCell(html, '2026-12-02'), /拍摄 · 第 1 段（原计划）/);
+  assert.match(noticeCell(html, '2026-12-03'), /拍摄 · 第 1 段（原计划）/);
+  assert.match(noticeCell(html, '2026-12-05'), /分段间的备注/);
+  assert.doesNotMatch(noticeCell(html, '2026-12-05'), /拍摄/);
+  assert.match(noticeCell(html, '2026-12-07'), /拍摄 · 第 2 段（原计划）/);
+  assert.doesNotMatch(html, /发布日期|无效备注|脚本/);
+});
+
+test('通告单支持纯备注、跨年份和旧格式发布日期，来源范围不会填入当前排期', () => {
+  const a = app();
+  a.run(`appState.topics[0].productionSteps = [];
+    appState.topics[0].publishDate = '';
+    appState.topics[0].notes = {'2027-02-28':'仅备注'};
+    appState.topics[0].canboxImport = {shootStart:'2026-11-28',shootEnd:'2026-12-05'};`);
+  let html = a.run('noticeSheetHtml(appState.topics[0])');
+  assert.match(noticeCell(html, '2027-02-28'), /仅备注/);
+  assert.match(html, /来源日期范围[^]*2026-11-28 ~ 2026-12-05/);
+  assert.doesNotMatch(html, /data-notice-date="2026|暂无日期安排/);
+  a.run(`appState.topics[0].publishDate = '2026-12-31';
+    appState.topics[0].productionSteps = [{key:'custom_review', name:'审片', startDate:'2026-12-31', endDate:'2027-01-02'}];`);
+  html = a.run('noticeSheetHtml(appState.topics[0])');
+  assert.match(html, /发布日期/);
+  assert.match(noticeCell(html, '2026-12-31'), /审片[^]*发布/);
+  assert.match(noticeCell(html, '2027-01-02'), /审片/);
+});
+
+test('弹出窗口被拦截时通告单 PNG 可在页面内预览及下载', async () => {
+  const a = app();
+  const dialog = {
+    replaceChildren(...children) { this.children = children; },
+    prepend(child) { this.children.unshift(child); },
+    showModal() { this.open = true; },
+    close() { this.open = false; }
+  };
+  const createElement = a.context.document.createElement;
+  a.context.document.createElement = tag => {
+    if (tag !== 'div') return { tag, style: {}, addEventListener(type, listener) { this[type] = listener; } };
+    const escapeNode = createElement(tag);
+    let html;
+    return { style: {}, offsetWidth: 820, offsetHeight: 500, remove() { this.removed = true; },
+      set textContent(text) { escapeNode.textContent = text; },
+      get innerHTML() { return html ?? escapeNode.innerHTML; },
+      set innerHTML(value) { html = value; }
+    };
+  };
+  let renderNode;
+  a.context.document.body.appendChild = node => { renderNode = node; };
+  a.context.window.open = () => null;
+  a.context.noticePreviewDialog = dialog;
+  a.run('workflowDialog = () => noticePreviewDialog');
+  a.context.html2canvas = async (node, options) => {
+    assert.equal(node, renderNode);
+    assert.equal(options.scale, 2);
+    assert.match(node.innerHTML, /通告单/);
+    return { toDataURL: () => 'data:image/png;base64,dGVzdA==' };
+  };
+  await a.run('exportCalendarImage()');
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.children[1].download, 'Example_通告单.png');
+  assert.equal(dialog.children[2].src, dialog.children[1].href);
+  assert.equal(renderNode.removed, true);
+  dialog.children[0].click();
+  assert.equal(dialog.open, false);
 });
 
 test('新建项目全部未安排，Canbox 仅填写实际拍摄日期', () => {
@@ -400,6 +489,23 @@ test('干净标签页不会清掉另一个标签页草稿；复制或重载新�
   assert.equal(storage.getItem(originalKey), null);
 });
 
+test('Canbox 列表显示单日通告日期，合并后保留间隔，重新拉取时跳过已导入项目', () => {
+  const a = app();
+  a.run(`canboxProjects = PocketCanbox.candidates({
+    '2026-12-11': [{id:'row1',name:'测试通告',type:'视频'}],
+    '2026-12-13': [{id:'row2',name:'测试通告',type:'视频'}]
+  }, 'https://canbox.example.invalid'); renderCanboxProjectList()`);
+  assert.match(a.element('canbox-project-list').innerHTML, /📅 2026-12-11/);
+  a.run('canboxSelectAll(); combineCanboxSelected()');
+  assert.match(a.element('canbox-project-list').innerHTML, /2026-12-11，2026-12-13/);
+  a.run('selectTopic = () => {}; importCanboxSelected(); importCanboxSelected()');
+  assert.equal(a.run('appState.topics.length'), 2);
+  const topic = JSON.parse(a.run('JSON.stringify(appState.topics[1])'));
+  assert.deepEqual(schedule.ranges(topic.productionSteps.find(step => step.key === 'shoot')).map(range => range.start),
+    ['2026-12-11', '2026-12-13']);
+  assert.equal(topic.publishDate, '');
+});
+
 test('普通设置只提交被修改字段，同一字段冲突保留到人工确认', async () => {
   const a = app(), base = a.data(), requests = [];
   const start = { topics: [base], settingsVersion: 3, settingsEpoch: null,
@@ -483,6 +589,120 @@ test('TML 识别已存在的自定义工序，保留原节点与其他日期', (
   a.run('parseTml(); applyTml()');
   assert.equal(a.data().productionSteps.find(s=>s.key==='custom_review').startDate, '2026-09-21');
   assert.deepEqual(a.data().productionSteps.filter(s=>s.key!=='custom_review'), before.productionSteps.filter(s=>s.key!=='custom_review'));
+});
+
+test('导出和复制的 TML 可导回跨年和多段拍摄，备注只输出一次并保留换行与重复文字', () => {
+  const source = app();
+  const attached = '第一行\n第一行\n\n  2027-01-08 下一行仍是备注';
+  const detached = '单独备注\n\n(保留括号)\n  缩进';
+  source.context.fixtureNotes = { '2027-01-01': attached, '2027-01-20': detached };
+  source.run(`const fixture = appState.topics[0];
+    PocketSchedule.setRanges(fixture.productionSteps[0],[{start:'2026-12-30',end:'2027-01-02'}]);
+    PocketSchedule.setRanges(fixture.productionSteps[1],[{start:'2027-01-01',end:'2027-01-02'},{start:'2027-01-05',end:'2027-01-05'}]);
+    PocketSchedule.setRanges(fixture.productionSteps[4],[{start:'2027-02-01',end:'2027-02-01'}]);
+    syncPublishFromStep(fixture);
+    fixture.notes = fixtureNotes;
+    exportTml('test')`);
+  const exported = source.element('tml-input').value;
+  assert.equal((exported.match(/\(2027-01-01\)/g) || []).length, 1);
+  let copied;
+  source.context.navigator.clipboard = { writeText: async value => { copied = value; } };
+  source.run("copyTml('test')");
+
+  for (const text of [exported, copied]) {
+    const a = app();
+    a.run("openTmlModal('test')");
+    a.element('tml-year').value = 2032;
+    a.element('tml-input').value = text;
+    a.run('parseTml(); applyTml()');
+    assert.deepEqual(a.data().notes, { '2027-01-01': attached, '2027-01-20': detached });
+    assert.equal(a.data().publishDate, '2027-02-01');
+    assert.deepEqual(a.data().productionSteps.map(step => schedule.ranges(step)), source.data().productionSteps.map(step => schedule.ranges(step)));
+    a.run("openTmlModal('test')");
+    a.element('tml-input').value = text;
+    a.run('parseTml(); applyTml()');
+    assert.deepEqual(a.data().notes, { '2027-01-01': attached, '2027-01-20': detached });
+  }
+});
+
+test('TML 兼容旧跨年、月日、简写和旧版重叠工序导出的重复备注', () => {
+  const a = app();
+  a.run("openTmlModal('test')");
+  a.element('tml-year').value = 2026;
+  a.element('tml-input').value = [
+    '脚本 12.28-1.3', '  (1.2 留样)', '  (1.2 留样)', '  (1.2 收件)',
+    '拍摄 1 12月30日～1月3日', '  (1.2 留样)', '  (1.2 留样)', '  (1.2 收件)',
+    '拍摄 2 2027-01-05', 'ACO 7.23–25', '发布 2027-01-08'
+  ].join('\n');
+  a.run('parseTml(); applyTml()');
+  assert.equal(a.data().productionSteps[0].endDate, '2027-01-03');
+  assert.equal(a.data().productionSteps[2].endDate, '2026-07-25');
+  assert.deepEqual(a.data().productionSteps[1].segments.map(segment => [segment.start, segment.end]), [
+    ['2026-12-30', '2027-01-03'], ['2027-01-05', '2027-01-05']
+  ]);
+  assert.deepEqual(a.data().notes, { '2027-01-02': '留样\n留样\n收件' });
+  assert.equal(a.data().publishDate, '2027-01-08');
+  assert.equal(a.run("parseTmlDate('2027-02-29',2028)"), null);
+  assert.equal(a.run("parseTmlRange('2027-12-31 ~ 2027-01-01',2028)"), null);
+});
+
+test('改动 TML 文本后须重新预览，选择导入不适用节点也保留其状态', () => {
+  const a = app();
+  a.run("setNodeSkipped('test',2); openTmlModal('test')");
+  a.element('tml-input').value = 'ACO 2028-04-15';
+  a.run('parseTml()');
+  assert.equal(a.run('tmlParsed.steps.acopy.selected'), false);
+  assert.match(a.element('tml-preview').innerHTML, /不适用/);
+  a.element('tml-input').value = 'ACO 2028-04-16';
+  a.run('tmlParsed.steps.acopy.selected = true; applyTml()');
+  assert.equal(a.data().productionSteps[2].startDate, '2026-09-09');
+  a.run('parseTml(); tmlParsed.steps.acopy.selected = true; applyTml()');
+  assert.equal(a.data().productionSteps[2].startDate, '2028-04-16');
+  assert.equal(a.data().productionSteps[2].skipped, true);
+  assert.deepEqual(schedule.ranges(a.data().productionSteps[2]), []);
+});
+
+test('旧排期历史保留不适用日期，新历史可还原当时的适用性和发布约束', () => {
+  const a = app(), original = a.data();
+  a.run(`const t = appState.topics[0];
+    setNodeSkipped('test',4);
+    const skipped = PocketWorkflow.snapshot(t);
+    setNodeSkipped('test',4);
+    const active = PocketWorkflow.snapshot(t);
+    t.scheduleHistory = [
+      {id:'new-skipped',before:skipped,changes:PocketWorkflow.diff(skipped,active)},
+      {id:'new-active',before:active,changes:PocketWorkflow.diff(active,skipped)},
+      {id:'old',before:[{key:'publish',name:'发布',color:'#fff',ranges:[]}],changes:[{key:'publish'}]}
+    ];
+    previewHistory('test','new-skipped')`);
+  a.element('schedule-review');
+  a.context.document.querySelectorAll = selector => selector === '[data-review-index]:checked' ? [{dataset:{reviewIndex:'0'}}] : [];
+  a.run('applyScheduleReview()');
+  assert.equal(a.data().productionSteps[4].skipped, true);
+  assert.equal(a.data().publishDate, '');
+  a.run("previewHistory('test','old'); applyScheduleReview()");
+  assert.equal(a.data().productionSteps[4].skipped, true);
+  assert.equal(a.data().productionSteps[4].startDate, original.publishDate);
+  a.run("previewHistory('test','new-active'); applyScheduleReview()");
+  assert.equal(a.data().productionSteps[4].skipped, false);
+  assert.equal(a.data().publishDate, original.publishDate);
+});
+
+test('应用通告日期预览对不适用节点默认不勾选，勾选也只改保留的计划', () => {
+  const a = app();
+  a.run(`const t = appState.topics[0];
+    t.canboxImport = { shootSegments: [{start:'2026-10-10',end:'2026-10-11'}] };
+    setNodeSkipped('test',1);
+    importShootDates('test')`);
+  const dialog = a.element('schedule-review');
+  assert.doesNotMatch(dialog.innerHTML.match(/<input[^>]+>/)[0], /checked/);
+  assert.match(dialog.innerHTML, /不适用/);
+  a.context.document.querySelectorAll = selector => selector === '[data-review-index]:checked' ? [{dataset:{reviewIndex:'0'}}] : [];
+  a.run('applyScheduleReview()');
+  assert.equal(a.data().productionSteps[1].skipped, true);
+  assert.deepEqual(schedule.ranges(a.data().productionSteps[1]), []);
+  a.run("setNodeSkipped('test',1)");
+  assert.deepEqual(schedule.ranges(a.data().productionSteps[1]), [{start:'2026-10-10',end:'2026-10-11'}]);
 });
 
 test('页面内联脚本和共享日期模块可解析', () => {

@@ -43,7 +43,7 @@ dialog{width:min(1160px,96vw)}.dialog-top{position:sticky;top:-24px;padding:8px 
 /* ===== 时间轴单元格统一 ===== */
 .timeline-head{display:flex;align-items:stretch}
 .timeline-head .timeline-name{display:flex;align-items:center;justify-content:center;flex-shrink:0}
-.timeline-date{display:flex;flex-direction:column;align-items:center;justify-content:center;flex-shrink:0;min-width:60px}
+.timeline-date{display:flex;flex-direction:column;align-items:center;justify-content:center;flex-shrink:0}
 .timeline-row{display:flex;align-items:stretch;min-height:80px}
 .tracks{display:flex;flex-direction:column;gap:4px;padding:8px 0}
 
@@ -60,4 +60,3 @@ dialog{width:min(1160px,96vw)}.dialog-top{position:sticky;top:-24px;padding:8px 
 
 /* ===== 确保内容完整显示 ===== */
 .time-label{max-width:180px;word-wrap:break-word;overflow-wrap:anywhere}
-.time-bar{min-width:40px;flex-shrink:0}

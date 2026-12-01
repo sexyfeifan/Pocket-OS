@@ -6,6 +6,14 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const M = require('./import-model');
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+const templateIds = ['projectKey', 'workItemType', 'templateId'];
+const mappingHosts = ['project.feishu.cn', 'meegle.com'];
+const mappingKeys = new Set([
+  ...Object.keys(M.fields).map(key => 'field:' + key),
+  ...Object.keys(M.steps).map(key => 'step:' + key)
+]);
+const draftIdPattern = /^fi_[a-f0-9]{40}$/;
+const sourceIdPattern = /^[A-Za-z0-9_-]{1,100}$/;
 const route = fn => (req, res) => Promise.resolve(fn(req, res)).catch(error => {
   if (!error.status) console.error('Import service:', error.message);
   // 429 错误时返回 Retry-After 头
@@ -20,6 +28,7 @@ const route = fn => (req, res) => Promise.resolve(fn(req, res)).catch(error => {
 
 module.exports = function createImportService({ dataDir, passwordEnabled, lock, atomicWrite, readTopics, saveTopic, broadcast }) {
   const directory = path.join(dataDir, 'integrations', 'feishu');
+  const mappingDirectory = path.join(directory, 'mappings');
   const credentialsFile = path.join(dataDir, 'integrations', 'feishu-credentials.json');
   const previews = new Map(), rates = new Map();
   const agent = express.Router(), admin = express.Router();
@@ -30,7 +39,7 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
   async function write(file, value) { await fs.mkdir(path.dirname(file), { recursive: true }); await atomicWrite(file, value); }
   async function credentials() { return readJson(credentialsFile, {}); }
   function draftPath(id) {
-    if (!/^fi_[a-f0-9]{40}$/.test(id)) M.fail('导入记录 ID 无效');
+    if (typeof id !== 'string' || !draftIdPattern.test(id)) M.fail('导入记录 ID 无效');
     return path.join(directory, id + '.json');
   }
   async function draft(id) {
@@ -96,6 +105,52 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
       await write(draftPath(item.id), item);
     }
     return item;
+  }
+  async function dismiss(id, topics) {
+    const item = await recover(await draft(id), topics);
+    if (item.status !== 'pending') M.fail('只能忽略待确认记录', 409);
+    item.status = 'dismissed';
+    await write(draftPath(id), item);
+  }
+  function mappingTemplate(input, defaultHost) {
+    const host = input.host === undefined ? defaultHost : input.host;
+    if (!mappingHosts.includes(host)) M.fail('来源站点无效');
+    const template = { host };
+    for (const key of templateIds) template[key] = M.id(input[key], key);
+    return template;
+  }
+  function mappingPath(template) {
+    return path.join(mappingDirectory, M.templateKey(template) + '.json');
+  }
+  function mappingEntries(mapping) {
+    return Object.entries(mapping || {}).filter(([key, value]) =>
+      mappingKeys.has(key) && typeof value === 'string' && sourceIdPattern.test(value)
+    );
+  }
+  async function templateMapping(template, learn = false) {
+    const stored = await readJson(mappingPath(template), null);
+    const confirmed = stored?.updatedBy === 'editor' ? Object.fromEntries(mappingEntries(stored.mapping)) : null;
+    const candidates = new Map();
+    function collect(mapping) {
+      for (const [key, value] of mappingEntries(mapping)) {
+        if (!candidates.has(key)) candidates.set(key, new Set());
+        candidates.get(key).add(value);
+      }
+    }
+    if (!confirmed && stored) collect(stored.mapping);
+    const key = M.templateKey(template);
+    for (const { feishuBinding: binding } of await readTopics()) {
+      if (binding?.source && M.templateKey(binding.source) === key) collect(binding.mapping);
+    }
+    const mapping = { ...confirmed }, alternatives = {};
+    for (const [field, values] of candidates) {
+      if (Object.hasOwn(mapping, field)) continue;
+      if (values.size > 1) alternatives[field] = [...values].sort();
+      else if (!confirmed || learn) mapping[field] = values.values().next().value;
+    }
+    const conflicts = Object.keys(alternatives).sort();
+    return { template, mapping, conflicts, alternatives, source: confirmed ? 'saved' : 'history',
+      message: '映射用于核对来源 ID；冲突字段需由用户确认。' };
   }
   function checkBinding(topic, payload, topics) {
     const key = M.sourceKey(payload.source);
@@ -205,155 +260,71 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
     res.json(summary(item, isLatest));
   }));
   agent.get('/mappings', route(async (req, res) => {
-    const source = { host: req.query.host || 'project.feishu.cn' };
-    if (!['project.feishu.cn', 'meegle.com'].includes(source.host)) M.fail('来源站点无效');
-    for (const key of ['projectKey', 'workItemType', 'templateId']) source[key] = M.id(req.query[key], key);
-    // 首先从已保存的映射中查询
-    const mappingKey = [source.host, source.projectKey, source.workItemType, source.templateId].join('/');
-    const mappingFile = path.join(directory, 'mappings', mappingKey + '.json');
-    const savedMapping = await readJson(mappingFile, null);
-    if (savedMapping) {
-      return res.json({
-        template: source,
-        mapping: savedMapping.mapping,
-        conflicts: [],
-        message: '使用已保存的映射配置',
-        source: 'saved'
-      });
-    }
-    // 如果没有保存的映射，从历史导入中查询
-    const bindings = (await lock(readTopics)).map(t => t.feishuBinding).filter(b => b && M.templateKey(b.source) === M.templateKey(source));
-    const mapping = {}, conflicts = new Set();
-    for (const binding of bindings) for (const [key, value] of Object.entries(binding.mapping || {})) {
-      if (mapping[key] && mapping[key] !== value) conflicts.add(key);
-      mapping[key] = value;
-    }
-    res.json({ template: source, mapping, conflicts: [...conflicts], message: '仅为已确认的来源 ID 映射；日期和业务数据仍需从飞书重新读取。冲突字段必须由用户确认。', source: 'history' });
-  }));
-  // 批量忽略草稿
-  agent.post('/imports/batch-dismiss', route(async (req, res) => {
-    const { draftIds } = req.body;
-    if (!Array.isArray(draftIds) || draftIds.length === 0) M.fail('请选择至少一条记录', 400);
-    if (draftIds.length > 50) M.fail('单次最多操作 50 条', 400);
-    const results = await lock(async () => {
-      const results = [];
-      for (const draftId of draftIds) {
-        try {
-          const item = await draft(draftId);
-          if (item.owner !== req.agentIdentity) {
-            results.push({ id: draftId, error: '无权操作此记录' });
-            continue;
-          }
-          if (item.status !== 'pending') {
-            results.push({ id: draftId, error: '只能操作待确认记录' });
-            continue;
-          }
-          item.status = 'dismissed';
-          await write(draftPath(item.id), item);
-          results.push({ id: draftId, success: true, action: 'dismissed' });
-        } catch (error) {
-          results.push({ id: draftId, error: error.message });
-        }
-      }
-      return results;
-    });
-    broadcast('import-update', {});
-    res.json({ results });
-  }));
-  // 写入映射
-  agent.post('/mappings', route(async (req, res) => {
-    const { host, projectKey, workItemType, templateId, mapping } = req.body;
-    if (!['project.feishu.cn', 'meegle.com'].includes(host)) M.fail('来源站点无效', 400);
-    M.id(projectKey, 'projectKey');
-    M.id(workItemType, 'workItemType');
-    M.id(templateId, 'templateId');
-    const validKeys = [
-      ...Object.keys(M.fields).map(k => 'field:' + k),
-      ...Object.keys(M.steps).map(k => 'step:' + k)
-    ];
-    for (const key of Object.keys(mapping)) {
-      if (!validKeys.includes(key)) M.fail('无效的映射键：' + key, 400);
-      if (typeof mapping[key] !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(mapping[key])) M.fail('映射值格式无效：' + key, 400);
-    }
-    const mappingKey = [host, projectKey, workItemType, templateId].join('/');
-    const mappingFile = path.join(directory, 'mappings', mappingKey + '.json');
-    await lock(async () => {
-      await write(mappingFile, {
-        host, projectKey, workItemType, templateId, mapping,
-        updatedAt: new Date().toISOString(),
-        updatedBy: req.agentIdentity
-      });
-    });
-    res.json({ success: true, message: '映射已保存' });
+    const template = mappingTemplate(req.query, 'project.feishu.cn');
+    res.json(await lock(() => templateMapping(template)));
   }));
   agent.use((req, res) => res.status(403).json({ error: 'Agent 仅能提交导入草稿、读取自身处理结果和已确认映射，不能直接修改项目' }));
 
-  // 映射管理接口
-  admin.get('/mappings', route(async (req, res) => {
-    const mappingDir = path.join(directory, 'mappings');
-    let files; try { files = await fs.readdir(mappingDir); } catch (error) { if (error.code === 'ENOENT') files = []; else throw error; }
-    const mappings = [];
-    for (const file of files.filter(f => f.endsWith('.json'))) {
-      try {
-        const mapping = await readJson(path.join(mappingDir, file), null);
-        if (mapping) mappings.push(mapping);
-      } catch {}
-    }
-    res.json({ total: mappings.length, mappings });
-  }));
-  admin.get('/mappings/:key', route(async (req, res) => {
-    const mappingFile = path.join(directory, 'mappings', req.params.key + '.json');
-    const mapping = await readJson(mappingFile, null);
-    if (!mapping) M.fail('映射不存在', 404);
-    res.json(mapping);
-  }));
-  // 从历史导入学习映射
-  admin.post('/mappings/learn', route(async (req, res) => {
-    const { host, projectKey, workItemType, templateId } = req.body;
-    if (!host || !projectKey || !workItemType || !templateId) M.fail('缺少必要参数', 400);
-    const topics = await readTopics();
-    const templateMappings = {};
-    // 从所有已绑定的项目中收集映射
-    for (const topic of topics) {
-      if (!topic.feishuBinding) continue;
-      const binding = topic.feishuBinding;
-      if (M.templateKey(binding.source) !== [host, projectKey, workItemType, templateId].join('/')) continue;
-      // 合并映射
-      for (const [key, value] of Object.entries(binding.mapping || {})) {
-        if (templateMappings[key] && templateMappings[key] !== value) {
-          // 冲突：保留现有值，记录冲突
-          continue;
-        }
-        templateMappings[key] = value;
-      }
-    }
-    if (Object.keys(templateMappings).length === 0) {
-      return res.json({ success: false, message: '没有找到可学习的映射' });
-    }
-    // 保存映射
-    const mappingKey = [host, projectKey, workItemType, templateId].join('/');
-    const mappingFile = path.join(directory, 'mappings', mappingKey + '.json');
-    await lock(async () => {
-      await write(mappingFile, {
-        host, projectKey, workItemType, templateId,
-        mapping: templateMappings,
-        updatedAt: new Date().toISOString(),
-        updatedBy: req.agentIdentity,
-        learnedFrom: 'history'
-      });
-    });
-    res.json({ success: true, message: '已从历史导入学习映射', mapping: templateMappings });
-  }));
   admin.get('/config', route(async (req, res) => {
     const config = await credentials();
     res.json({ enabled: !!passwordEnabled, token: config.digest ? { active: true, createdAt: config.createdAt, suffix: config.suffix } : { active: false } });
   }));
-  admin.use((req, res, next) => { try { requireProtection(); next(); } catch (e) { res.status(e.status).json({ error: e.message }); } });
+  admin.use((req, res, next) => {
+    try {
+      requireProtection();
+      if (req.accessRole !== 'editor') M.fail('需要管理权限', 403);
+      next();
+    } catch (error) { res.status(error.status).json({ error: error.message }); }
+  });
   admin.use((req, res, next) => {
     if (req.method === 'POST' && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)))
       return res.status(400).json({ error: '请求正文必须是 JSON 对象' });
     next();
   });
+  admin.get('/mappings', route(async (req, res) => {
+    if (Object.keys(req.query).length) {
+      const template = mappingTemplate(req.query, 'project.feishu.cn');
+      return res.json(await lock(() => templateMapping(template)));
+    }
+    let entries;
+    try { entries = await fs.readdir(mappingDirectory, { recursive: true, withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') entries = []; else throw error; }
+    const mappings = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      try {
+        const stored = await readJson(path.join(entry.parentPath, entry.name), null);
+        if (stored) mappings.push(stored);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
+    }
+    res.json({ total: mappings.length, mappings });
+  }));
+  admin.get('/mappings/:key', route(async (req, res) => {
+    const parts = req.params.key.split('/');
+    if (parts.length !== 4) M.fail('模板标识无效');
+    const [host, projectKey, workItemType, templateId] = parts;
+    const template = mappingTemplate({ host, projectKey, workItemType, templateId });
+    const mapping = await readJson(mappingPath(template), null);
+    if (!mapping) M.fail('映射不存在', 404);
+    res.json(mapping);
+  }));
+  admin.post('/mappings', route(async (req, res) => {
+    const template = mappingTemplate(req.body);
+    const { mapping } = req.body;
+    if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) M.fail('mapping 必须是对象');
+    if (Object.keys(mapping).length !== mappingEntries(mapping).length) M.fail('存在不支持的映射字段或无效的来源 ID');
+    const result = await lock(async () => {
+      await write(mappingPath(template), { ...template, mapping, updatedAt: new Date().toISOString(), updatedBy: 'editor' });
+      return templateMapping(template);
+    });
+    res.json({ ...result, success: true, message: '映射已保存' });
+  }));
+  admin.post('/mappings/learn', route(async (req, res) => {
+    const template = mappingTemplate(req.body);
+    res.json(await lock(() => templateMapping(template, true)));
+  }));
   admin.get('/schema', (req, res) => res.json(require('./import-openapi.json')));
   admin.post('/token', route(async (req, res) => {
     const token = 'poi_' + crypto.randomBytes(32).toString('base64url');
@@ -383,12 +354,31 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
     });
     res.json(result);
   }));
-  admin.post('/imports/:id/dismiss', route(async (req, res) => {
-    await lock(async () => {
-      const item = await recover(await draft(req.params.id), await readTopics());
-      if (item.status !== 'pending') M.fail('只能忽略待确认记录', 409);
-      item.status = 'dismissed'; await write(draftPath(item.id), item);
+  admin.post('/imports/batch-dismiss', route(async (req, res) => {
+    const { draftIds } = req.body;
+    if (!Array.isArray(draftIds) || draftIds.length === 0) M.fail('请选择至少一条记录');
+    if (draftIds.length > 50) M.fail('单次最多操作 50 条');
+    if (new Set(draftIds).size !== draftIds.length) M.fail('导入记录 ID 不能重复');
+    for (const id of draftIds) draftPath(id);
+    const results = await lock(async () => {
+      const topics = await readTopics(), outcomes = [];
+      for (const id of draftIds) {
+        try {
+          await dismiss(id, topics);
+          outcomes.push({ id, success: true, action: 'dismissed' });
+        } catch (error) {
+          if (!error.status) console.error('Import dismiss:', error.message);
+          outcomes.push({ id, error: error.status ? error.message : '保存导入状态失败，请重试' });
+        }
+      }
+      return outcomes;
     });
+    if (results.some(result => result.success)) broadcast('import-update', {});
+    res.json({ results });
+  }));
+  admin.post('/imports/:id/dismiss', route(async (req, res) => {
+    await lock(async () => dismiss(req.params.id, await readTopics()));
+    broadcast('import-update', {});
     res.json({ success: true });
   }));
   admin.post('/imports/:id/preview', route(async (req, res) => {

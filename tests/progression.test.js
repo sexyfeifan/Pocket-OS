@@ -42,6 +42,7 @@ test('延期、暂停、等待反馈都阻止自动结束，不制造后续日�
     const s={...step(),exception:{kind,reason:'现场变化'}},p=auto([s]);
     assert.equal(W.stepState(p,s,'2026-10-01'),kind);
     assert.equal(W.stats(p,'2026-10-01').planned,0);
+    assert.equal(W.stats(p,'2026-10-01').percent,0);
     const a=W.attention([p],'2026-10-01');assert.equal(a.upcoming.length+a.today.length+a.overdue.length,0);assert.equal(a.exceptions.length,1);
     assert.match(W.dateText(s),/原计划/);
   }
@@ -49,9 +50,20 @@ test('延期、暂停、等待反馈都阻止自动结束，不制造后续日�
 test('分段空档等待后续段，不自动结束第一段；整个节点按最后结束日判断',()=>{
   const s={...step(),segments:[{start:'2026-09-10',end:'2026-09-11'},{start:'2026-09-20',end:'2026-09-21'}]},p=auto([s]);
   assert.equal(W.stepState(p,s,'2026-09-12'),'between');
+  assert.equal(W.stats(p,'2026-09-12').percent,0);
   assert.equal(W.stepState(p,s,'2026-09-21'),'active');
   assert.equal(W.stepState(p,s,'2026-09-22'),'elapsed');
   assert.equal(W.stats(p,'2026-09-22').planned,1);
+});
+test('完成比例与已结束数一致：提前人工确认、按计划结束和进行中',()=>{
+  const confirmed={...step(),key:'script',done:true,startDate:'2026-10-01',endDate:'2026-10-03'};
+  const elapsed={...step(),key:'outline',startDate:'2026-09-05',endDate:'2026-09-09'};
+  const active=step();
+  const p=auto([confirmed,elapsed,active]);
+  const today='2026-09-11';
+  assert.equal(W.stats(p,today).percent,67);
+  assert.equal(W.progressText(p,today),'已结束 2/3 个节点 · 按计划 1 · 人工确认 1');
+  assert.deepEqual(W.stats(W.publicTopic(p),today),W.stats(p,today));
 });
 test('自动结束后改到未来恢复未开始，但人工确认的完成不会因改期而消失',()=>{
   const s=step(),p=auto([s]);

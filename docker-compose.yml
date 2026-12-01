@@ -4,6 +4,7 @@ services:
     environment:
       POCKET_OS_PASSWORD: ${POCKET_OS_PASSWORD:-}
       POCKET_OS_VIEW_PASSWORD: ${POCKET_OS_VIEW_PASSWORD:-}
+      POCKET_OS_PUBLIC_VIEW: "${POCKET_OS_PUBLIC_VIEW:-false}"
     ports:
       - "8080:8080"
     volumes:

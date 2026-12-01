@@ -160,12 +160,79 @@ test('来源映射可按模板查询，不泄露项目内容；忽略候选保�
   assert.equal((await json(await call(agentBase+'/imports/'+item.id,{role:'agent'}))).status,'dismissed');
   assert.equal((await call(adminBase+'/imports/'+item.id+'/preview',{method:'POST',body:{mode:'create',title:'不会创建'}})).status,409);
 });
+test('映射管理读取和保存使用同一模板，历史冲突留空直到管理员确认', async () => {
+  const {host, projectKey, workItemType} = fixture().source;
+  const template = {host, projectKey, workItemType, templateId: 'mapping_history'};
+  const query = '/mappings?' + new URLSearchParams(template);
+  for (const [id, sourceField] of [['history-one', 'field_code_a'], ['history-two', 'field_code_b']]) {
+    const item = await submit(id, payload => {
+      payload.source.templateId = template.templateId;
+      payload.fieldKeys.projectCode = sourceField;
+    });
+    await apply(item, await preview(item), ['field:projectCode', 'field:cooperationPlatforms']);
+  }
+  const learn = await json(await call(adminBase + '/mappings/learn', { method:'POST', body: template }));
+  assert.deepEqual(learn.conflicts, ['field:projectCode']);
+  assert.deepEqual(learn.alternatives['field:projectCode'], ['field_code_a', 'field_code_b']);
+  assert.deepEqual(learn.mapping, {'field:cooperationPlatforms':'field_partner'});
+  assert.equal((await json(await call(adminBase + '/mappings'))).total, 0);
+  assert.deepEqual(await json(await call(adminBase + query)), learn);
+  assert.deepEqual(await json(await call(agentBase + query, {role:'agent'})), learn);
+
+  const body = {...template, mapping: {'field:cooperationPlatforms':'field_partner'}};
+  for (const route of ['/mappings', '/mappings/learn']) {
+    assert.equal((await call(adminBase + route, {method:'POST', body, role:'viewer'})).status,403);
+    assert.equal((await call(adminBase + route, {method:'POST', body, role:null})).status,401);
+    assert.equal((await call(agentBase + route, {method:'POST', body, role:'agent'})).status,403);
+    assert.equal((await call(adminBase + route, {method:'POST', body, role:'agent'})).status,403);
+  }
+  for (const invalid of [null, [], 'text', {'field:unknown':'field_code_a'}, {'field:projectCode':36}]) {
+    assert.equal((await call(adminBase + '/mappings', {method:'POST', body:{...template, mapping:invalid}})).status,400);
+  }
+  assert.equal((await call(adminBase + '/mappings', {method:'POST', body:{...body, templateId:'bad template'}})).status,400);
+  const saved = await json(await call(adminBase + '/mappings', {method:'POST', body}));
+  assert.deepEqual(saved.conflicts, learn.conflicts);
+  assert.deepEqual(saved.alternatives, learn.alternatives);
+  assert.equal((await json(await call(adminBase + '/mappings'))).total, 1);
+  const savedPath = encodeURIComponent(Object.values(template).join('/'));
+  assert.deepEqual((await json(await call(adminBase + '/mappings/' + savedPath))).mapping, body.mapping);
+
+  body.mapping['field:projectCode'] = 'field_code_b';
+  await json(await call(adminBase + '/mappings', {method:'POST', body}));
+  const result = await json(await call(agentBase + query, {role:'agent'}));
+  assert.equal(result.source, 'saved');
+  assert.deepEqual(result.mapping, body.mapping);
+  assert.deepEqual(result.conflicts, []);
+});
+test('仅管理员可批量忽略，非法列表全部拒绝，处理过的记录不会被覆盖', async () => {
+  const pending = await submit('batch-pending'), completed = await submit('batch-completed');
+  const applied = await apply(completed, await preview(completed), []);
+  const route = '/imports/batch-dismiss';
+  const body = { draftIds: [pending.id, completed.id] };
+  assert.equal((await call(agentBase + route, {method:'POST', body, role:'agent'})).status,403);
+  assert.equal((await call(adminBase + route, {method:'POST', body, role:'agent'})).status,403);
+  assert.equal((await call(adminBase + route, {method:'POST', body, role:'viewer'})).status,403);
+  for (const draftIds of [[], [pending.id, 'invalid'], [pending.id, pending.id]]) {
+    assert.equal((await call(adminBase + route, {method:'POST', body:{draftIds}})).status,400);
+  }
+  assert.equal((await json(await call(adminBase + '/imports/' + pending.id))).status,'pending');
+  const result = await json(await call(adminBase + route, {method:'POST', body}));
+  assert.deepEqual(result.results, [
+    {id:pending.id, success:true, action:'dismissed'}, {id:completed.id, error:'只能忽略待确认记录'}
+  ]);
+  for (const [item, status] of [[pending, 'dismissed'], [completed, 'applied']]) {
+    assert.equal((await json(await call(adminBase + '/imports/' + item.id))).status,status);
+  }
+  assert(await topic(applied.topicId));
+});
 test('重启后从项目提交回执恢复中断的收件箱状态，重试不重复写入',async()=>{
   const item=await submit('crash'),p=await preview(item),result=await apply(item,p);
   const file=path.join(dir,'integrations','feishu',item.id+'.json'),record=JSON.parse(await fs.readFile(file,'utf8'));
   record.status='pending';delete record.result;
   await fs.writeFile(file,JSON.stringify(record));
   await stop();await start();
+  const ignored = await json(await call(adminBase + '/imports/batch-dismiss', {method:'POST', body:{draftIds:[item.id]}}));
+  assert.equal(ignored.results[0].error, '只能忽略待确认记录');
   const repaired=await json(await call(agentBase+'/imports/'+item.id,{role:'agent'}));
   assert.equal(repaired.status,'applied');assert.equal(repaired.result.topicId,result.topicId);
   const retried=await apply(item,p);
@@ -195,6 +262,8 @@ test('凭证轮换撤销旧权限，新凭证不能读取旧凭证的请求；�
   assert.equal((await call(agentBase+'/schema',{role:'agent',bearer:old})).status,401);
   assert.equal((await call(agentBase+'/imports/'+item.id,{role:'agent'})).status,403);
   assert.equal((await call(adminBase+'/imports/'+item.id)).status,200);
+  const result = await json(await call(adminBase + '/imports/batch-dismiss', {method:'POST', body:{draftIds:[item.id]}}));
+  assert(result.results[0].success);
   await json(await call(adminBase+'/token',{method:'DELETE'}));
   assert.equal((await call(agentBase+'/schema',{role:'agent'})).status,401);
 });
@@ -202,6 +271,9 @@ test('没有管理密码时所有 Agent 及导入写入禁用，不能意外继�
   await stop();await start(false);
   assert.equal((await json(await call(adminBase+'/config',{role:null}))).enabled,false);
   assert.equal((await call(adminBase+'/token',{method:'POST',body:{},role:null})).status,403);
+  assert.equal((await call(adminBase+'/mappings',{role:null})).status,403);
+  assert.equal((await call(adminBase+'/mappings',{method:'POST',body:{},role:null})).status,403);
+  assert.equal((await call(adminBase+'/imports/batch-dismiss',{method:'POST',body:{},role:null})).status,403);
   assert.equal((await call(agentBase+'/imports',{method:'POST',role:'agent',key:'no-password',body:fixture()})).status,403);
   assert.equal((await call('/api/data',{role:'agent'})).status,403);
   assert.equal((await call('/api/data',{role:null,headers:{Authorization:'bearer '+token}})).status,403);

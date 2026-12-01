@@ -83,9 +83,9 @@
     const rows=data.single ? data.items[0].productionSteps.filter(s=>S.ranges(s).length).map(s=>({title:s.name,subtitle:W.stateLabels[W.stepState(data.items[0],s)],subtitleHtml:'',events:data.events.filter(e=>!e.note&&e.key===s.key)})) : data.items.map(t=>{
       const st = W.stats(t);
       const platformIconsHtml = W.platformIcons(t.platforms, 14);
-      const doneText = `${st.done}/${st.total}`;
+      const doneText = `${W.mode(t)==='calendar'?'已结束':'已完成'} ${st.settled}/${st.total}`;
       const iconsHtml = platformIconsHtml ? `<span class="timeline-icons">${platformIconsHtml}</span>` : '';
-      const progressHtml = `<span class="timeline-progress">${doneText}</span>`;
+      const progressHtml = `<span class="timeline-progress" title="${esc(W.progressText(t))}">${doneText}</span>`;
       return {id:t.id,title:t.title,subtitle:'',subtitleHtml:`${iconsHtml}${progressHtml}`,events:data.events.filter(e=>e.topicId===t.id)};
     });
     if(data.single && data.events.some(e=>e.note))rows.push({title:'日期备注',subtitle:'仅查看',subtitleHtml:'',events:data.events.filter(e=>e.note)});
@@ -237,148 +237,6 @@
   window.addEventListener('pageshow',e=>{if(e.persisted){timer=setInterval(()=>{if(!document.hidden)load();},7200000);load();connect();}});
   let resizeFrame;window.addEventListener('resize',()=>{cancelAnimationFrame(resizeFrame);resizeFrame=requestAnimationFrame(()=>{document.querySelectorAll('[data-timeline-key]').forEach(root=>{if(root.clientWidth)drawTimeline(root);});});});
 
-  // 同步到日历功能
-  function initSyncCalendar() {
-    const syncBtn = $('sync-calendar');
-    const syncDialog = $('sync-dialog');
-    const closeSyncBtn = $('close-sync');
-    const copyBtn = $('copy-sync-prompt');
-    const downloadBtn = $('download-ics');
-    const promptTextarea = $('sync-prompt');
-
-    if (!syncBtn || !syncDialog) return;
-
-    // 标准语句模板
-    const syncPromptTemplate = `请帮我将 Pocket OS 的排期日程同步到 Apple 日历。
-
-Pocket OS 地址：{{POCKET_URL}}
-日程数据接口：GET /api/calendar/events
-
-请执行以下步骤：
-1. 调用 Pocket OS API 获取日程数据：
-   curl -s "{{POCKET_URL}}/api/calendar/events?from={{FROM_DATE}}&to={{TO_DATE}}"
-
-2. 将返回的 JSON 数据转换为标准 .ics 文件格式
-
-3. 生成 .ics 文件并提供下载
-
-4. 告诉我如何导入到 Apple 日历：
-   - iPhone/iPad：用 Safari 打开 .ics 文件，点击"添加到日历"
-   - Mac：双击 .ics 文件，选择日历
-
-要求：
-- 使用 Asia/Shanghai 时区
-- 包含所有未完成项目的排期节点
-- 包含日期备注
-- 多段拍摄生成独立事件
-- 事件标题格式："项目名称 - 节点名称"`;
-
-    // 打开对话框
-    syncBtn.onclick = () => {
-      const baseUrl = window.location.origin;
-      const fromDate = new Date().toISOString().slice(0, 10);
-      const toDate = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-
-      const prompt = syncPromptTemplate
-        .replace('{{POCKET_URL}}', baseUrl)
-        .replace('{{POCKET_URL}}', baseUrl)
-        .replace('{{FROM_DATE}}', fromDate)
-        .replace('{{TO_DATE}}', toDate);
-
-      promptTextarea.value = prompt;
-      syncDialog.showModal();
-    };
-
-    // 关闭对话框
-    closeSyncBtn.onclick = () => syncDialog.close();
-    syncDialog.addEventListener('click', (e) => {
-      if (e.target === syncDialog) syncDialog.close();
-    });
-
-    // 复制语句
-    copyBtn.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(promptTextarea.value);
-        copyBtn.textContent = '✅ 已复制';
-        setTimeout(() => { copyBtn.textContent = '📋 复制语句'; }, 2000);
-      } catch {
-        promptTextarea.select();
-        document.execCommand('copy');
-        copyBtn.textContent = '✅ 已复制';
-        setTimeout(() => { copyBtn.textContent = '📋 复制语句'; }, 2000);
-      }
-    };
-
-    // 直接下载 .ics 文件
-    downloadBtn.onclick = async () => {
-      try {
-        downloadBtn.textContent = '⏳ 生成中...';
-        const baseUrl = window.location.origin;
-        const fromDate = new Date().toISOString().slice(0, 10);
-        const toDate = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-
-        const response = await fetch(`${baseUrl}/api/calendar/events?from=${fromDate}&to=${toDate}`);
-        const data = await response.json();
-
-        if (data.total === 0) {
-          alert('没有日程需要同步');
-          downloadBtn.textContent = '⬇️ 直接下载 .ics 文件';
-          return;
-        }
-
-        // 生成 .ics 文件
-        let ics = `BEGIN:VCALENDAR
-VERSION:2.0
-PRODID:-//Pocket OS//Calendar Export//CN
-CALSCALE:GREGORIAN
-METHOD:PUBLISH
-X-WR-CALNAME:Pocket OS 排期
-X-WR-TIMEZONE:Asia/Shanghai
-
-`;
-
-        for (const event of data.events) {
-          const startDate = event.startDate.replace(/-/g, '');
-          const endDateObj = new Date(event.endDate + 'T00:00:00');
-          endDateObj.setDate(endDateObj.getDate() + 1);
-          const endDateExclusive = endDateObj.toISOString().slice(0, 10).replace(/-/g, '');
-          const escapeICS = (str) => str.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
-
-          ics += `BEGIN:VEVENT
-UID:${event.uid}
-DTSTART;VALUE=DATE:${startDate}
-DTEND;VALUE=DATE:${endDateExclusive}
-SUMMARY:${escapeICS(event.title)}
-DESCRIPTION:${escapeICS(event.description)}
-CATEGORIES:${event.categories.map(c => escapeICS(c)).join(',')}
-STATUS:${event.status}
-END:VEVENT
-
-`;
-        }
-
-        ics += 'END:VCALENDAR';
-
-        // 下载文件
-        const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `pocket-os-calendar-${fromDate}.ics`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-        downloadBtn.textContent = '✅ 已下载';
-        setTimeout(() => { downloadBtn.textContent = '⬇️ 直接下载 .ics 文件'; }, 2000);
-      } catch (err) {
-        alert('生成失败: ' + err.message);
-        downloadBtn.textContent = '⬇️ 直接下载 .ics 文件';
-      }
-    };
-  }
-
-  initSyncCalendar();
+  PocketCalendarDownload.bind($('sync-dialog'), $('sync-calendar'), '/api/view/calendar.ics');
   load();connect();
 })();

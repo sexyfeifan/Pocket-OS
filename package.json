@@ -1,6 +1,6 @@
 {
   "name": "pocket-os",
-  "version": "1.9.21",
+  "version": "1.9.22",
   "description": "智能自媒体操作系统 — 面向J型创作者的内容全生命周期管理",
   "main": "server.js",
   "scripts": {
@@ -10,9 +10,6 @@
     "check": "node --check server.js && npm test"
   },
   "dependencies": {
-    "express": "^4.21.2"
-  },
-  "overrides": {
-    "qs": "6.16.0"
+    "express": "^4.22.3"
   }
 }

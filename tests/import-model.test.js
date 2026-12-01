@@ -113,6 +113,8 @@ test('接口规范版本及字段与实现一致，所有本地引用可以解�
     Object.values(v).forEach(visit);
   }
   visit(doc);
+  assert.equal(doc.paths['/mappings'].post, undefined);
+  assert.equal(doc.paths['/imports/batch-dismiss'], undefined);
   assert.doesNotThrow(()=>W.businessText({formats:null,cooperationPlatforms:'legacy'}));
 });
 test('导入的新项目不按飞书状态自动完成；只读只展示业务资料', () => {
@@ -136,4 +138,31 @@ test('界面转义来源文本，不执行链接脚本；前后端新脚本可�
   assert(!unsafeImg, '包含不安全的 img 标签');
   assert(!html.includes('<svg')); assert(!html.includes('href="javascript:'));
   for(const file of ['imports.js','imports-server.js','import-model.js']) new vm.Script(fs.readFileSync(path.join(__dirname,'..',file),'utf8'));
+});
+test('项目编辑显示导入的自定义渠道和平台，分别修改并保存', () => {
+  const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+  const t = { ...fresh(), productionSteps: [], platforms: ['团队官网'], cooperationPlatforms: ['抖音', '合作方自有渠道'] };
+  const saves = [];
+  const context = vm.createContext({
+    PocketWorkflow: W, PLATFORMS: ['抖音', '小红书'], CATEGORIES: ['内容'],
+    appState: { topics: [t] }, _topicConflicts: new Map(), scheduleHistory: new Map(),
+    escapeHtml: value => String(value ?? ''),
+    workflowEditorHtml: () => '', workflowHistoryHtml: () => '', shortTime: () => '',
+    markUpdated() {}, saveData() { saves.push(structuredClone(t)); }, logAction() {}, renderAll() {}
+  });
+  vm.runInContext(read('imports.js'), context);
+  vm.runInContext(read('editor.js'), context);
+  const inline = read('index.html');
+  vm.runInContext(inline.slice(inline.indexOf('  function togglePlatform('), inline.indexOf('  function toggleFormat(')), context);
+  const html = vm.runInContext('projectEditorHtml(appState.topics[0])', context);
+  assert.match(html, /data-platform="团队官网"[^>]*aria-pressed="true"/);
+  assert.match(html, /checked data-platform="合作方自有渠道"/);
+  vm.runInContext("togglePlatform('local','抖音'); togglePlatform('local','抖音')", context);
+  assert.deepEqual(t.platforms, ['团队官网']);
+  assert.deepEqual(t.cooperationPlatforms, ['抖音', '合作方自有渠道']);
+  const handler = html.match(/data-platform="合作方自有渠道" onchange="([^"]+)"/)[1];
+  vm.runInContext('(function () { ' + handler + ' }).call({dataset:{platform:"合作方自有渠道"},checked:false})', context);
+  assert.deepEqual(t.platforms, ['团队官网']);
+  assert.deepEqual(Array.from(t.cooperationPlatforms), ['抖音']);
+  assert.equal(saves.length, 3);
 });

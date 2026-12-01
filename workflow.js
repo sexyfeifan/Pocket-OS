@@ -34,27 +34,14 @@
   function stats(topic, today=day(topic)) {
     const all = topic.productionSteps || [], steps=all.filter(s=>!s.skipped);
     const states=steps.map(s=>stepState(topic,s,today)), done=states.filter(s=>s==='done').length, planned=states.filter(s=>s==='elapsed').length;
-    const scheduled = steps.filter(s => S.ranges(s).length).length;
-    // 按实际日期计算进度：结束日已过算完成，结束日未过算进行中
-    // 手动模式（mode === 'manual'）使用人工确认进度
-    // 自动模式（mode === 'calendar'）使用日期进度
-    let percent;
-    if (mode(topic) === 'manual') {
-      percent = steps.length ? Math.round(done / steps.length * 100) : 0;
-    } else {
-      const completedByDate = steps.filter(s => {
-        const rs = S.ranges(s);
-        return rs.length && rs.at(-1).end < today;
-      }).length;
-      const activeByDate = steps.filter(s => {
-        const rs = S.ranges(s);
-        return rs.length && rs.at(-1).end >= today && rs[0].start <= today;
-      }).length;
-      percent = steps.length ? 
-        Math.round((completedByDate + activeByDate * 0.5) / steps.length * 100) : 0;
-    }
-    return { total: steps.length, done, planned, settled:done+planned, skipped:all.length-steps.length, scheduled,
-      unscheduled: steps.filter((s,i) => states[i]!=='done'&&!S.ranges(s).length).length,
+    const hasDates = steps.map(s => S.ranges(s).length > 0);
+    const settled = done + planned;
+    const percent = steps.length
+      ? (settled === steps.length ? 100 : Math.min(99, Math.round(settled / steps.length * 100)))
+      : 0;
+    return { total: steps.length, done, planned, settled, skipped:all.length-steps.length,
+      scheduled: hasDates.filter(Boolean).length,
+      unscheduled: hasDates.filter((dated, i) => !dated && states[i] !== 'done').length,
       percent };
   }
   function progressText(topic, today) {

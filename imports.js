@@ -6,6 +6,13 @@ var PocketImports = (() => {
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   const statuses = { pending:'待确认', applied:'已应用', dismissed:'已忽略' };
   const nodeStatuses = { not_started:'未开始', doing:'进行中', finished:'已完成', unknown:'未知' };
+  const mappingFields = {
+    'field:title':'项目名称', 'field:projectCode':'项目号', 'field:formats':'横竖屏',
+    'field:advertising':'广告项目', 'field:cooperationPlatforms':'合作渠道', 'field:platforms':'发布平台',
+    'field:outlineDocument':'大纲文档', 'field:scriptDocument':'脚本文档',
+    'step:outline':'大纲节点', 'step:script':'脚本节点', 'step:shoot':'拍摄节点',
+    'step:acopy':'ACO 节点', 'step:bcopy':'BCO 节点', 'step:publish':'发布节点'
+  };
   let dialog, state = {}, generation = 0, busy = false;
   const $ = id => document.getElementById(id);
   function valueText(value) {
@@ -82,14 +89,18 @@ var PocketImports = (() => {
     const current = generation, query = '?status=' + state.filter + '&page=' + state.page + '&q=' + encodeURIComponent(state.query);
     const data = await request('/imports' + query);
     if (current !== generation || !dialog.open) return;
+    if (data.page > Math.max(1, data.pages)) {
+      state.page = Math.max(1, data.pages);
+      return list();
+    }
     shell('从飞书选择项目', '<p class="workflow-help">这里只列出 Agent 已提交的候选项目，不是飞书全部项目。点击刷新获取新提交；选择后可绑定已有项目或新建。未确认前不改变任何排期。</p>' +
       '<div class="import-toolbar">' + button('settings', 'Agent 接入设置') + button('refresh', '刷新列表') + button('mapping', '映射管理') + '</div>' +
-      (state.filter === 'pending' && data.items.length > 0 ? '<div class="import-batch-actions"><label><input type="checkbox" id="select-all" data-import-action="select-all"> 全选</label>' +
+      (state.filter === 'pending' && data.items.length > 0 ? '<div class="import-batch-actions"><label><input type="checkbox" id="select-all"> 全选本页</label>' +
         button('batch-dismiss', '批量忽略选中', '', false) + '<span id="selected-count">已选 0 条</span></div>' : '') +
       '<form class="import-search"><label>记录状态<select id="import-filter">' + Object.entries(statuses).map(([k,v]) => '<option value="' + k + '"' + (state.filter === k ? ' selected' : '') + '>' + v + '</option>').join('') +
       '</select></label><label>搜索项目<input id="import-search" type="search" placeholder="项目名、项目号或飞书 ID" value="' + esc(state.query) + '"></label><button class="editor-button">搜索</button></form>' +
       '<p class="workflow-help">共 ' + data.total + ' 条 · 第 ' + data.page + ' 页</p><div class="import-candidates">' + data.items.map(item =>
-        '<article>' + (state.filter === 'pending' ? '<label class="import-select"><input type="checkbox" data-draft-id="' + esc(item.id) + '" data-import-action="select-draft"></label>' : '') +
+        '<article>' + (state.filter === 'pending' ? '<label class="import-select"><input type="checkbox" aria-label="选择 ' + esc(item.title) + '" data-draft-id="' + esc(item.id) + '"></label>' : '') +
         '<div class="import-item-content"><strong>' + esc(item.title) + '</strong><p>' + esc(item.projectCode || '项目号未填写') + ' · 飞书 ID ' + esc(item.source.workItemId) +
         '</p><p class="workflow-help">来源读取：' + esc(new Date(item.source.fetchedAt).toLocaleString('zh-CN')) + ' · ' + statuses[item.status] + '</p>' +
         button('detail', item.status === 'pending' ? '选择并核对' : '查看记录', item.id) + '</div></article>').join('') +
@@ -108,9 +119,16 @@ var PocketImports = (() => {
     dialog.querySelectorAll('[data-draft-id]').forEach(cb => {
       cb.addEventListener('change', updateSelectedCount);
     });
+    updateSelectedCount();
   }
   function updateSelectedCount() {
     const selected = dialog.querySelectorAll('[data-draft-id]:checked').length;
+    const total = dialog.querySelectorAll('[data-draft-id]').length;
+    const all = $('select-all');
+    if (all) {
+      all.checked = total > 0 && selected === total;
+      all.indeterminate = selected > 0 && selected < total;
+    }
     const countEl = $('selected-count');
     if (countEl) countEl.textContent = '已选 ' + selected + ' 条';
     const batchBtn = dialog.querySelector('[data-import-action="batch-dismiss"]');
@@ -139,9 +157,9 @@ var PocketImports = (() => {
       'POST /api/agent/v1/imports 提交符合 schemaVersion=1 的候选数据，携带 Idempotency-Key；同一次请求重试必须使用同一个键和完全相同的内容，重新读取或修改内容时使用新键。\n' +
       '仅生成待确认草稿，返回 reviewPath 让我在 Pocket OS 手动绑定或新建、预览并确认。失败不要宣称成功。Token 只从密钥配置读取，不要输出。';
   }
-  async function mapping() {
-    const current = generation;
-    shell('映射管理', '<p class="workflow-help">配置飞书字段 ID 与 Pocket OS 字段的对应关系。映射保存后，后续导入相同模板的项目会自动应用。</p>' +
+  function mapping() {
+    state.mappingData = null;
+    shell('映射管理', '<p class="workflow-help">按模板核对字段和节点的来源 ID。保存后 Agent 可读取这些映射，导入仍由你确认。</p>' +
       '<div class="import-mapping-form">' +
       '<label class="editor-field">飞书站点<select id="mapping-host"><option value="project.feishu.cn">project.feishu.cn</option><option value="meegle.com">meegle.com</option></select></label>' +
       '<label class="editor-field">空间 ID<input id="mapping-project-key" placeholder="projectKey" maxlength="100"></label>' +
@@ -149,83 +167,54 @@ var PocketImports = (() => {
       '<label class="editor-field">模板 ID<input id="mapping-template-id" placeholder="templateId" maxlength="100"></label>' +
       '<div class="import-mapping-actions">' +
       '<button class="editor-button" data-import-action="load-mapping">加载当前映射</button>' +
-      '<button class="editor-button" data-import-action="learn-mapping">从历史导入学习</button>' +
+      '<button class="editor-button" data-import-action="learn-mapping">预览历史映射</button>' +
       '</div>' +
       '</div>' +
       '<div id="mapping-fields" class="import-mapping-fields"></div>',
       button('list', '返回列表') + button('save-mapping', '保存映射', '', true));
   }
-  async function loadMapping() {
-    const current = generation;
-    const host = $('mapping-host').value;
-    const projectKey = $('mapping-project-key').value.trim();
-    const workItemType = $('mapping-work-item-type').value.trim();
-    const templateId = $('mapping-template-id').value.trim();
-    if (!projectKey || !workItemType || !templateId) {
-      error('请填写空间 ID、工作项类型和模板 ID');
+  function mappingTemplate() {
+    return {
+      host: $('mapping-host').value, projectKey: $('mapping-project-key').value.trim(),
+      workItemType: $('mapping-work-item-type').value.trim(), templateId: $('mapping-template-id').value.trim()
+    };
+  }
+  function sameTemplate(left, right) {
+    return Object.keys(left).every(key => left[key] === right[key]);
+  }
+  function renderMapping(data, hint = '') {
+    $('mapping-fields').innerHTML = (hint ? '<p class="workflow-help">' + esc(hint) + '</p>' : '') +
+      Object.entries(mappingFields).map(([key, label]) => {
+        const ids = data.alternatives?.[key] || [];
+        return '<label class="editor-field">' + label + '<input data-mapping-key="' + key +
+          '" maxlength="100" placeholder="飞书字段 / 节点 ID" value="' + esc(data.mapping[key] || '') + '">' +
+          (ids.length ? '<small class="import-warning">历史来源 ID：' + esc(ids.join('、')) + '。请核对后填写。</small>' : '') +
+          '</label>';
+      }).join('');
+    state.mappingData = data.template;
+  }
+  async function loadMapping(learn = false) {
+    const template = mappingTemplate();
+    const ids = [template.projectKey, template.workItemType, template.templateId];
+    if (ids.some(id => !/^[A-Za-z0-9_-]{1,100}$/.test(id))) {
+      error('空间 ID、工作项类型和模板 ID 需使用字母、数字、下划线或连字符');
       return;
     }
-    try {
-      const data = await request('/mappings?host=' + encodeURIComponent(host) +
-        '&projectKey=' + encodeURIComponent(projectKey) +
-        '&workItemType=' + encodeURIComponent(workItemType) +
-        '&templateId=' + encodeURIComponent(templateId));
-      if (current !== generation || !dialog.open) return;
-      const fields = [
-        { key: 'field:title', label: '项目名称' },
-        { key: 'field:projectCode', label: '项目号' },
-        { key: 'field:formats', label: '横竖屏' },
-        { key: 'field:advertising', label: '广告项目' },
-        { key: 'field:cooperationPlatforms', label: '合作渠道' },
-        { key: 'field:platforms', label: '发布平台' },
-        { key: 'field:outlineDocument', label: '大纲文档' },
-        { key: 'field:scriptDocument', label: '脚本文档' },
-        { key: 'step:outline', label: '大纲节点' },
-        { key: 'step:script', label: '脚本节点' },
-        { key: 'step:shoot', label: '拍摄节点' },
-        { key: 'step:acopy', label: 'ACO 节点' },
-        { key: 'step:bcopy', label: 'BCO 节点' },
-        { key: 'step:publish', label: '发布节点' }
-      ];
-      const html = fields.map(f => '<label class="editor-field">' + f.label + '<input data-mapping-key="' + f.key +
-        '" placeholder="飞书字段/节点 ID" value="' + esc(data.mapping[f.key] || '') + '"></label>').join('');
-      $('mapping-fields').innerHTML = html + (data.conflicts.length ?
-        '<p class="import-warning">冲突字段：' + data.conflicts.join(', ') + '。请手动确认正确映射。</p>' : '');
-      state.mappingData = { host, projectKey, workItemType, templateId };
-    } catch (e) { if (current === generation) error(e.message); }
+    const data = learn ? await request('/mappings/learn', 'POST', template) :
+      await request('/mappings?' + new URLSearchParams(template));
+    if (!sameTemplate(template, mappingTemplate())) return;
+    renderMapping(data, learn ? '请核对历史建议，点击保存后才会生效。' : '');
   }
   async function saveMapping() {
-    if (!state.mappingData) { error('请先加载映射'); return; }
+    if (!state.mappingData || !sameTemplate(state.mappingData, mappingTemplate())) { error('请先加载当前模板的映射'); return; }
     const mapping = {};
     dialog.querySelectorAll('[data-mapping-key]').forEach(el => {
       const value = el.value.trim();
       if (value) mapping[el.dataset.mappingKey] = value;
     });
-    try {
-      await request('/mappings', 'POST', { ...state.mappingData, mapping });
-      showToast('映射已保存', 'success');
-      await list();
-    } catch (e) { error(e.message); }
-  }
-  async function learnMapping() {
-    const host = $('mapping-host').value;
-    const projectKey = $('mapping-project-key').value.trim();
-    const workItemType = $('mapping-work-item-type').value.trim();
-    const templateId = $('mapping-template-id').value.trim();
-    if (!projectKey || !workItemType || !templateId) {
-      error('请填写空间 ID、工作项类型和模板 ID');
-      return;
-    }
-    try {
-      const result = await request('/mappings/learn', 'POST', { host, projectKey, workItemType, templateId });
-      if (result.success) {
-        showToast(result.message, 'success');
-        // 重新加载映射
-        await loadMapping();
-      } else {
-        showToast(result.message, 'warn');
-      }
-    } catch (e) { error(e.message); }
+    const result = await request('/mappings', 'POST', { ...state.mappingData, mapping });
+    if (sameTemplate(result.template, mappingTemplate())) renderMapping(result);
+    showToast(result.message, 'success');
   }
   async function batchDismiss() {
     const selected = [...dialog.querySelectorAll('[data-draft-id]:checked')].map(cb => cb.dataset.draftId);
@@ -320,10 +309,8 @@ var PocketImports = (() => {
       if (action === 'mapping') return await mapping();
       if (action === 'load-mapping') return await loadMapping();
       if (action === 'save-mapping') return await saveMapping();
-      if (action === 'learn-mapping') return await learnMapping();
+      if (action === 'learn-mapping') return await loadMapping(true);
       if (action === 'batch-dismiss') return await batchDismiss();
-      if (action === 'select-all') return; // 由事件监听器处理
-      if (action === 'select-draft') return; // 由事件监听器处理
       if (action === 'detail') return await detail(id);
       if (action === 'search') { state.filter = $('import-filter').value; state.query = $('import-search').value.trim(); state.page = 1; return await list(); }
       if (action === 'prev' || action === 'next') { state.page += action === 'prev' ? -1 : 1; return await list(); }
@@ -366,9 +353,9 @@ var PocketImports = (() => {
     finally { busy = false; }
   }
   function businessHtml(t) {
-    const cooperationPlatforms = Array.isArray(t.cooperationPlatforms) ? t.cooperationPlatforms : [];
-    // 使用全局 PLATFORMS 或默认值
-    const platforms = typeof PLATFORMS !== 'undefined' ? PLATFORMS : ['哔哩哔哩', '抖音', '小红书', '视频号', '微博'];
+    const cooperationPlatforms = Array.isArray(t.cooperationPlatforms) ? t.cooperationPlatforms.filter(value => typeof value === 'string') : [];
+    const defaults = typeof PLATFORMS !== 'undefined' ? PLATFORMS : ['哔哩哔哩', '抖音', '小红书', '视频号', '微博'];
+    const platforms = [...new Set([...defaults, ...cooperationPlatforms])];
     return '<div class="editor-section editor-section--compact">' +
       '<div class="editor-section__header">' +
       '<h3 class="editor-section__title">项目资料</h3>' +
@@ -387,7 +374,8 @@ var PocketImports = (() => {
         const isChecked = cooperationPlatforms.includes(p);
         const platformIcon = typeof PocketWorkflow !== 'undefined' ? PocketWorkflow.platformIcons([p], 16) : '';
         return '<label class="cooperation-option"><input type="checkbox" ' + (isChecked ? 'checked ' : '') +
-          'onchange="PocketImports.toggleCooperationPlatform(\'' + t.id + '\',\'' + p + '\',this.checked)">' + platformIcon + '<span>' + esc(p) + '</span></label>';
+          'data-platform="' + esc(p) + '" onchange="PocketImports.toggleCooperationPlatform(\'' + t.id + '\',this.dataset.platform,this.checked)">' +
+          platformIcon + '<span>' + esc(p) + '</span></label>';
       }).join('') + '</div></div>' +
       '<div class="editor-field-grid">' +
       ['outlineDocument', 'scriptDocument'].map((key, i) => '<label class="editor-field">' + (i ? '脚本' : '大纲') + '文档链接<input id="business-' + key + '" data-draft type="url" value="' + esc(t[key] || '') +
@@ -430,6 +418,11 @@ var PocketImports = (() => {
   function toggleCooperationPlatform(id, platform, checked) {
     const t = appState.topics.find(t => t.id === id); if (!t) return;
     const current = Array.isArray(t.cooperationPlatforms) ? t.cooperationPlatforms : [];
+    if (checked && !current.includes(platform) && current.length >= 20) {
+      showToast('最多可保存 20 个合作渠道', 'warn');
+      renderAll();
+      return;
+    }
     t.cooperationPlatforms = checked ? [...new Set([...current, platform])] : current.filter(v => v !== platform);
     markUpdated(t); saveData();
   }
@@ -437,6 +430,6 @@ var PocketImports = (() => {
     const id = new URLSearchParams(location.search).get('import');
     if (id && /^fi_[a-f0-9]{40}$/.test(id)) open('', id);
   }
-  return { open, businessHtml, bindingHtml, editField, editFormat, start,
+  return { open, businessHtml, bindingHtml, editField, editFormat, toggleCooperationPlatform, start,
     action: (id, action) => projectAction(id, action).catch(e => { if (!e.cancelled) error(e.message); }) };
 })();

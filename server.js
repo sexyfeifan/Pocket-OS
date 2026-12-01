@@ -7,6 +7,7 @@ const https = require('https');
 const crypto = require('crypto');
 const Workflow = require('./workflow');
 const ImportModel = require('./import-model');
+const CalendarExport = require('./calendar-export');
 let importService;
 
 const app = express();
@@ -25,6 +26,14 @@ const VIEW_PASSWORD = process.env.POCKET_OS_VIEW_PASSWORD || '';
 if (VIEW_PASSWORD && (!ACCESS_PASSWORD || VIEW_PASSWORD === ACCESS_PASSWORD)) {
   throw new Error('查看密码要求同时设置不同的管理密码 POCKET_OS_PASSWORD');
 }
+const PUBLIC_VIEW_ENABLED = !!ACCESS_PASSWORD && !VIEW_PASSWORD && process.env.POCKET_OS_PUBLIC_VIEW === 'true';
+const platformIcons = ['weibo', 'douyin', 'bilibili', 'wechat', 'xiaohongshu', 'orientation'];
+const viewPaths = new Set([
+  '/view', '/canbox', '/view.webmanifest', '/api/view/data', '/api/view/events', '/api/view/calendar.ics',
+  '/schedule.js', '/workflow.js', '/timeline.js', '/viewer.js', '/viewer.css', '/calendar-download.js',
+  '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/favicon.ico',
+  ...platformIcons.map(icon => '/icons/' + icon + '-64.png')
+]);
 
 // Common browser protections apply to both credential domains.
 app.use((req, res, next) => {
@@ -46,15 +55,7 @@ app.use((req, res, next) => {
   if (/^Bearer\s/i.test(req.headers.authorization || '')) return res.status(403).json({ error: 'Agent 凭证不能访问管理接口' });
   if (!ACCESS_PASSWORD) { req.accessRole = 'editor'; return next(); }
 
-  // 只读看板路径列表
-  const viewPaths = ['/view','/canbox','/view.webmanifest','/api/view/data','/api/view/events','/schedule.js','/workflow.js','/timeline.js','/viewer.js','/viewer.css','/icon-192.png','/icon-512.png','/apple-touch-icon.png','/favicon.ico'];
-  const isViewPath = ['GET','HEAD'].includes(req.method) && viewPaths.includes(req.path);
-
-  // 如果没有设置查看密码，只读看板可以免密码访问
-  if (!VIEW_PASSWORD && isViewPath) {
-    req.accessRole = 'viewer';
-    return next();
-  }
+  const isViewPath = ['GET','HEAD'].includes(req.method) && viewPaths.has(req.path);
 
   const header = req.headers.authorization || '';
   const encoded = header.startsWith('Basic ') ? header.slice(6) : '';
@@ -70,6 +71,7 @@ app.use((req, res, next) => {
     if (isViewPath) return next();
     return res.status(403).json({ error: '查看权限不能访问管理功能或修改项目' });
   }
+  if (PUBLIC_VIEW_ENABLED && isViewPath) { req.accessRole = 'viewer'; return next(); }
   res.setHeader('WWW-Authenticate', 'Basic realm="Pocket OS"');
   return res.status(401).send('需要 Pocket OS 访问密码');
 });
@@ -78,14 +80,13 @@ app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.ht
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get(['/view','/canbox'], (req, res) => res.sendFile(path.join(__dirname, 'view.html')));
 app.get('/view.webmanifest', (req, res) => res.json({ name:'Pocket OS 只读看板', short_name:'排期看板', start_url:'/view', scope:'/view', display:'standalone', theme_color:'#FAF7F2', background_color:'#FAF7F2', icons:[{src:'/icon-192.png',sizes:'192x192',type:'image/png'},{src:'/icon-512.png',sizes:'512x512',type:'image/png'}] }));
-for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css'])
+for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js'])
   app.get('/' + file, (req, res) => res.sendFile(path.join(__dirname, file)));
 app.get('/manifest.json', (req, res) => res.sendFile(path.join(__dirname, 'manifest.json')));
 app.get('/icon-192.png', (req, res) => res.sendFile(path.join(__dirname, 'icon-192.png')));
 app.get('/icon-512.png', (req, res) => res.sendFile(path.join(__dirname, 'icon-512.png')));
 
 // 平台图标和横竖屏图标
-const platformIcons = ['weibo', 'douyin', 'bilibili', 'wechat', 'xiaohongshu', 'orientation'];
 platformIcons.forEach(icon => {
   app.get(`/icons/${icon}-64.png`, (req, res) => res.sendFile(path.join(__dirname, 'icons', `${icon}-64.png`)));
 });
@@ -147,82 +148,39 @@ app.get('/api/view/events', (req, res) => {
   const timer = setInterval(() => res.write(': heartbeat\n\n'), 20000);
   req.on('close', () => { clearInterval(timer); viewClients.delete(res); });
 });
-app.get('/api/access', (req, res) => res.json({ protected: !!ACCESS_PASSWORD, viewerEnabled: !!VIEW_PASSWORD }));
+app.get('/api/access', (req, res) => res.json({
+  protected: !!ACCESS_PASSWORD,
+  viewerEnabled: !!VIEW_PASSWORD,
+  publicView: PUBLIC_VIEW_ENABLED
+}));
 
-// ── 日程导出 API（用于 Apple 日历等） ──
-app.get('/api/calendar/events', async (req, res) => {
-  try {
-    const topics = await withMutationLock(readAllTopics);
-    const from = req.query.from || new Date().toISOString().slice(0, 10);
-    const to = req.query.to || addDays(from, 90); // 默认导出90天
-    const events = [];
-
-    for (const topic of topics) {
-      if (topic.completed) continue;
-
-      for (const step of (topic.productionSteps || [])) {
-        if (step.skipped || step.cleared) continue;
-
-        // 处理多段拍摄
-        const ranges = step.key === 'shoot' && step.segments?.length
-          ? step.segments
-          : step.startDate ? [{ start: step.startDate, end: step.endDate || step.startDate }] : [];
-
-        for (const range of ranges) {
-          if (!range.start || range.start > to || range.end < from) continue;
-
-          events.push({
-            uid: `${topic.id}-${step.key}-${range.start}@pocket-os`,
-            title: `${topic.title} - ${step.name}`,
-            description: `项目：${topic.title}\n节点：${step.name}\n状态：${step.done ? '已完成' : '进行中'}`,
-            startDate: range.start,
-            endDate: range.end,
-            location: '',
-            categories: [step.name, topic.category || '内容'],
-            status: step.done ? 'COMPLETED' : 'CONFIRMED',
-            projectName: topic.title,
-            stepName: step.name,
-            stepKey: step.key,
-            color: step.color || '#B37D56'
-          });
-        }
+function calendarExport({ includeNotes, format }) {
+  return async (req, res) => {
+    const range = CalendarExport.dateRange(req.query);
+    if (!range) return res.status(400).json({ error: '请选择有效日期，结束日期不能早于开始日期' });
+    try {
+      const topics = await withMutationLock(readAllTopics);
+      const events = CalendarExport.eventsForExport(topics, range, { includeNotes });
+      if (format === 'json') {
+        return res.json({ version: BUILD_VERSION, exportedAt: new Date().toISOString(), ...range, total: events.length, events });
       }
-
-      // 处理日期备注
-      for (const [date, note] of Object.entries(topic.notes || {})) {
-        if (date >= from && date <= to) {
-          events.push({
-            uid: `${topic.id}-note-${date}@pocket-os`,
-            title: `${topic.title} - 备注`,
-            description: note,
-            startDate: date,
-            endDate: date,
-            location: '',
-            categories: ['备注'],
-            status: 'CONFIRMED',
-            projectName: topic.title,
-            stepName: '备注',
-            stepKey: 'note'
-          });
-        }
-      }
+      if (!events.length) return res.status(404).json({ error: '这段时间没有可导出的日程' });
+      const calendar = CalendarExport.toIcs(events);
+      res.set({
+        'Content-Type': 'text/calendar; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="pocket-os-calendar-' + range.from + '.ics"'
+      });
+      return res.send(calendar);
+    } catch (error) {
+      console.error('日程导出失败:', error.message);
+      return res.status(500).json({ error: '日程导出失败，请稍后重试' });
     }
+  };
+}
 
-    events.sort((a, b) => a.startDate.localeCompare(b.startDate));
-
-    res.json({
-      version: BUILD_VERSION,
-      exportedAt: new Date().toISOString(),
-      from,
-      to,
-      total: events.length,
-      events
-    });
-  } catch (err) {
-    res.status(500).json({ error: '日程导出失败: ' + err.message });
-  }
-});
-
+app.get('/api/calendar/events', calendarExport({ includeNotes: true, format: 'json' }));
+app.get('/api/calendar.ics', calendarExport({ includeNotes: true, format: 'ics' }));
+app.get('/api/view/calendar.ics', calendarExport({ includeNotes: false, format: 'ics' }));
 app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');

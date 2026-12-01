@@ -50,6 +50,8 @@ function editorStepHtml(t,s,index) {
 }
 function projectEditorHtml(t) {
   const W=PocketWorkflow,cb=t.canboxImport,tasks=t.preparationTasks||[],conflict=_topicConflicts.get(t.id);
+  const platforms = Array.isArray(t.platforms) ? t.platforms.filter(value => typeof value === 'string') : [];
+  const platformOptions = [...new Set([...PLATFORMS, ...platforms])];
   return `<article id="card-${t.id}" class="project-editor topic-card">
   <div class="editor-top"><span>项目 · 直接编辑</span><button data-save-status onclick="flushSave()" aria-live="polite">已保存</button></div>
   ${conflict?`<div class="node-exception"><p>其他设备已修改或删除这个项目，请先解决同步冲突。</p><button onclick="resolveConflictUseServer('${t.id}')">采用服务器版本</button><button onclick="resolveConflictOverwrite('${t.id}')">保留当前版本</button></div>`:''}
@@ -61,7 +63,7 @@ function projectEditorHtml(t) {
     <div class="editor-section__header">
       <h3 class="editor-section__title">分类与平台 · ${escapeHtml(t.category||'内容')}</h3>
       <div class="editor-section__icons">
-        ${W.platformIcons(t.platforms, 16)}${W.formatIcons(t.formats, 14)}
+        ${W.platformIcons(platforms, 16)}${W.formatIcons(t.formats, 14)}
       </div>
     </div>
     <div class="editor-section__content">
@@ -71,7 +73,7 @@ function projectEditorHtml(t) {
       <div class="editor-field-row">
         <label class="editor-field-label">发布平台</label>
         <div class="platform-selector">
-          ${PLATFORMS.map(p=>`<button onclick="togglePlatform('${t.id}','${p}')" aria-pressed="${(t.platforms||[]).includes(p)}" class="platform-btn">${p}</button>`).join('')}
+          ${platformOptions.map(platform => `<button type="button" data-platform="${escapeHtml(platform)}" onclick="togglePlatform('${t.id}',this.dataset.platform)" aria-pressed="${platforms.includes(platform)}" class="platform-btn">${escapeHtml(platform)}</button>`).join('')}
         </div>
       </div>
       <div class="editor-field-row">

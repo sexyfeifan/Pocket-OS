@@ -3,19 +3,43 @@ const {spawn}=require('node:child_process');
 let child,dir,base;
 const headers=role=>({Authorization:'Basic '+Buffer.from(role+':'+(role==='editor'?'test-editor-only':'test-viewer-only')).toString('base64'),'Content-Type':'application/json'});
 async function request(url,role='viewer',method='GET',body){const res=await fetch(base+url,{method,headers:headers(role),...(body?{body:JSON.stringify(body)}:{})});return res;}
-test.before(async()=>{
-  dir=await fs.mkdtemp(path.join(os.tmpdir(),'pocket-view-test-'));const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const port=s.address().port;await new Promise(r=>s.close(r));base='http://127.0.0.1:'+port;
-  child=spawn(process.execPath,['server.js'],{cwd:path.resolve(__dirname,'..'),env:{...process.env,PORT:String(port),POCKET_OS_DATA_DIR:dir,POCKET_OS_PASSWORD:'test-editor-only',POCKET_OS_VIEW_PASSWORD:'test-viewer-only'},stdio:'ignore'});
+async function startServer({ editorPassword, viewerPassword, publicView }) {
+  const listener = net.createServer();
+  await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
+  const port = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  base = 'http://127.0.0.1:' + port;
+  child = spawn(process.execPath, ['server.js'], {
+    cwd: path.resolve(__dirname, '..'),
+    env: {
+      ...process.env, PORT: String(port), POCKET_OS_DATA_DIR: dir,
+      POCKET_OS_PASSWORD: editorPassword, POCKET_OS_VIEW_PASSWORD: viewerPassword,
+      POCKET_OS_PUBLIC_VIEW: publicView
+    },
+    stdio: 'ignore'
+  });
   for(let i=0;i<100;i++){try{if((await request('/api/system','editor')).ok)return;}catch{}await new Promise(r=>setTimeout(r,40));}throw new Error('server did not start');
+}
+async function stopServer() {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const stopped = new Promise(resolve => child.once('exit', resolve));
+  child.kill();
+  await stopped;
+}
+test.before(async()=>{
+  dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-view-test-'));
+  await startServer({ editorPassword: 'test-editor-only', viewerPassword: 'test-viewer-only', publicView: 'true' });
 });
-test.after(async()=>{if(child){const stopped=new Promise(r=>child.once('exit',r));child.kill();await stopped;}if(dir)await fs.rm(dir,{recursive:true,force:true});});
+test.after(async()=>{await stopServer();if(dir)await fs.rm(dir,{recursive:true,force:true});});
 test('只读入口要求身份，管理凭证与查看凭证隔离',async()=>{
   assert.equal((await fetch(base+'/view')).status,401);
   assert.equal((await request('/view')).status,200);assert.equal((await request('/canbox')).status,200);
   assert.equal((await request('/timeline.js')).status,200);
+  assert.equal((await request('/calendar-download.js')).status,200);
+  assert.equal((await request('/icons/douyin-64.png')).status,200);
   assert.equal((await request('/index.html')).status,403);assert.equal((await request('/','editor')).status,200);
   const manifest=await(await request('/view.webmanifest')).json();assert.equal(manifest.start_url,'/view');
-  for(const p of ['/api/data','/api/export','/api/logs','/api/events','/api/public/topics','/workbench.js','/editor.js'])assert.equal((await request(p)).status,403,p);
+  for(const p of ['/api/data','/api/export','/api/logs','/api/events','/api/public/topics','/api/calendar/events','/api/calendar.ics','/workbench.js','/editor.js'])assert.equal((await request(p)).status,403,p);
   for(const [p,m] of [['/api/topic/test','POST'],['/api/topic/test','DELETE'],['/api/settings','POST'],['/api/settings/apikey','POST'],['/api/log','POST'],['/api/data','POST']])assert.equal((await request(p,'viewer',m,{})).status,403,p);
 });
 test('只读数据使用白名单并保留拍摄间隔，连续读取不会改动文件',async()=>{
@@ -55,4 +79,91 @@ test('兼容公开日历 API 也不会把拍摄间隔输出成连续事件',asyn
   const key=(await(await request('/api/settings/apikey','editor','POST',{})).json()).apiKey;
   const res=await fetch(base+'/api/public/calendar?from=2026-09-03&to=2026-09-04',{headers:{...headers('editor'),'x-api-key':key}});
   assert.equal(res.status,200);assert.equal((await res.json()).events.length,0);
+});
+
+test('日历下载保留全天日期和分段，查看导出只包含制作节点', async () => {
+  const topic = {
+    id: 'calendar_test',
+    title: '项目,;明细\\标题' + '长中文标题😀'.repeat(10),
+    _version: 0,
+    productionSteps: [{
+      key: 'shoot', name: '拍摄', done: true,
+      segments: [{ start: '2026-12-30', end: '2026-12-31' }, { start: '2027-01-03', end: '2027-01-03' }]
+    },{
+      key: 'feedback', name: '反馈', startDate: '2026-12-31',
+      exception: { kind: 'waiting', reason: 'INTERNAL-REASON' }
+    },{
+      key: 'unused', name: '不适用测试', skipped: true, startDate: '2026-12-31'
+    }],
+    notes: { '2026-12-30': 'INTERNAL-NOTE\r\n第二行\r第三行\n第四行' }
+  };
+  assert.equal((await request('/api/topic/calendar_test', 'editor', 'POST', topic)).status, 200);
+
+  const query = '?from=2026-12-30&to=2027-01-03';
+  const admin = await request('/api/calendar.ics' + query, 'editor');
+  const viewer = await request('/api/view/calendar.ics' + query);
+  const editorView = await request('/api/view/calendar.ics' + query, 'editor');
+  assert.equal(admin.status, 200);
+  assert.equal(viewer.status, 200);
+  assert.match(viewer.headers.get('content-type'), /^text\/calendar;\s*charset=utf-8$/i);
+  assert.match(viewer.headers.get('content-disposition'), /attachment; filename="pocket-os-calendar-2026-12-30\.ics"/);
+  assert.equal(viewer.headers.get('cache-control'), 'no-store');
+  assert.equal((await fetch(base + '/api/view/calendar.ics' + query)).status, 401);
+
+  const raw = await viewer.text();
+  const unfolded = raw.replace(/\r\n /g, '');
+  assert.equal((unfolded.match(/^BEGIN:VEVENT$/gm) || []).length, 3);
+  assert.match(unfolded, /DTSTART;VALUE=DATE:20261230\r\nDTEND;VALUE=DATE:20270101/);
+  assert.match(unfolded, /DTSTART;VALUE=DATE:20270103\r\nDTEND;VALUE=DATE:20270104/);
+  assert.match(unfolded, /DTSTAMP:\d{8}T\d{6}Z/);
+  assert(unfolded.includes('项目\\,\\;明细\\\\标题'));
+  assert.equal(unfolded.includes('STATUS:COMPLETED'), false);
+  assert.equal(unfolded.includes('不适用测试'), false);
+  assert.equal(unfolded.includes('INTERNAL'), false);
+  assert.equal((await editorView.text()).includes('INTERNAL'), false);
+  assert.equal(raw.endsWith('END:VCALENDAR\r\n'), true);
+  assert.equal(/[^\r]\n/.test(raw), false);
+  assert(raw.split('\r\n').every(line => Buffer.byteLength(line) <= 75));
+  const adminIcs = (await admin.text()).replace(/\r\n /g, '');
+  assert(adminIcs.includes('INTERNAL-NOTE\\n第二行\\n第三行\\n第四行'));
+
+  const json = await (await request('/api/calendar/events' + query, 'editor')).json();
+  assert.equal(json.total, 4);
+  assert.equal(json.events.filter(e => e.stepKey === 'shoot').length, 2);
+  assert.equal(json.events.find(e => e.stepKey === 'shoot').status, 'COMPLETED');
+  assert.equal(json.events.find(e => e.stepKey === 'note').description, topic.notes['2026-12-30']);
+  assert.equal((await request('/api/view/calendar.ics?from=2026-02-30')).status, 400);
+  assert.equal((await request('/api/view/calendar.ics?from=2026-12-31&to=2026-12-30')).status, 400);
+  assert.equal((await request('/api/view/calendar.ics?from=2027-01-01&to=2027-01-02')).status, 404);
+});
+
+test('设置管理密码后看板默认需要登录，显式公开仅开放看板资源', async () => {
+  await stopServer();
+  await startServer({ editorPassword: 'test-editor-only', viewerPassword: '', publicView: '' });
+  let status = await (await request('/api/access', 'editor')).json();
+  assert.deepEqual(status, { protected: true, viewerEnabled: false, publicView: false });
+  const path = '/api/view/calendar.ics?from=2026-12-30&to=2027-01-03';
+  for (const route of ['/view', '/canbox', '/api/view/data', '/api/view/events', path]) {
+    assert.equal((await fetch(base + route)).status, 401, route);
+  }
+  assert.equal((await request('/view', 'editor')).status, 200);
+
+  await stopServer();
+  await startServer({ editorPassword: 'test-editor-only', viewerPassword: '', publicView: 'true' });
+  status = await (await request('/api/access', 'editor')).json();
+  assert.deepEqual(status, { protected: true, viewerEnabled: false, publicView: true });
+  for (const route of ['/view', '/canbox', '/api/view/data', '/icons/douyin-64.png', path]) {
+    assert.equal((await fetch(base + route)).status, 200, route);
+  }
+  assert.equal((await fetch(base + '/api/calendar.ics')).status, 401);
+  assert.equal((await fetch(base + '/api/calendar/events')).status, 401);
+  assert.equal((await fetch(base + '/api/data')).status, 401);
+  assert.equal((await fetch(base + '/api/data', { method: 'POST' })).status, 401);
+
+  await stopServer();
+  await startServer({ editorPassword: '', viewerPassword: '', publicView: '' });
+  assert.equal((await fetch(base + '/')).status, 200);
+  assert.equal((await fetch(base + '/view')).status, 200);
+  assert.equal((await fetch(base + path)).status, 200);
+  assert.equal((await fetch(base + '/api/calendar/events')).status, 200);
 });

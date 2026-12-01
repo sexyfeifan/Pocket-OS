@@ -5,9 +5,11 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const { isDeepStrictEqual } = require('node:util');
 const Workflow = require('./workflow');
 const ImportModel = require('./import-model');
 const CalendarExport = require('./calendar-export');
+const { BackupStore, readTopicDirectory, topicsForRestore, settingsForRestore } = require('./backup-store');
 let importService;
 
 const app = express();
@@ -17,6 +19,7 @@ const DATA_DIR = process.env.POCKET_OS_DATA_DIR
   : path.join(__dirname, 'data');
 const TOPICS_DIR = path.join(DATA_DIR, 'topics');
 const APP_STATE_FILE = path.join(DATA_DIR, 'app_state.json');
+const PUBLIC_API_KEY_FILE = path.join(DATA_DIR, 'public-api-key.json');
 const LEGACY_DATA_FILE = path.join(DATA_DIR, 'schedule_data.json');
 const LOG_DIR = path.join(DATA_DIR, 'logs');
 const STARTUP_TIME = new Date().toISOString();
@@ -34,10 +37,28 @@ const viewPaths = new Set([
   '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/favicon.ico',
   ...platformIcons.map(icon => '/icons/' + icon + '-64.png')
 ]);
+const requestedLimit = Number(process.env.POCKET_OS_API_RATE_LIMIT);
+const apiRateMax = Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+  ? Math.min(requestedLimit, 10000) : 240;
+const apiRateWindow = 60_000;
+const apiRequestCounts = new Map();
+const securityPolicy = [
+  "default-src 'self'",
+  "base-uri 'self'",
+  "object-src 'none'",
+  "frame-ancestors 'self'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com",
+  "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data: blob:",
+  "connect-src 'self'"
+].join('; ');
 
 // Common browser protections apply to both credential domains.
 app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy', securityPolicy);
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'same-origin');
   if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
   if (!['GET','HEAD','OPTIONS'].includes(req.method)) {
@@ -47,6 +68,37 @@ app.use((req, res, next) => {
   }
   next();
 });
+app.use('/api', (req, res, next) => {
+  // The Agent router already limits both failure attempts and valid Token requests.
+  if (/^\/agent\/v1(?:\/|$)/i.test(req.path)) return next();
+  const now = Date.now();
+  const ip = req.socket.remoteAddress || 'unknown';
+  let entry = apiRequestCounts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    if (!entry && apiRequestCounts.size >= 10000) {
+      res.setHeader('Retry-After', '60');
+      return res.status(429).json({ error: '请求过于频繁，请稍后重试', retryAfter: 60 });
+    }
+    entry = { count: 0, resetAt: now + apiRateWindow };
+    apiRequestCounts.set(ip, entry);
+  }
+  const allowed = entry.count < apiRateMax;
+  if (allowed) entry.count++;
+  res.setHeader('X-RateLimit-Limit', apiRateMax);
+  res.setHeader('X-RateLimit-Remaining', apiRateMax - entry.count);
+  res.setHeader('X-RateLimit-Reset', Math.ceil(entry.resetAt / 1000));
+  if (!allowed) {
+    const retryAfter = Math.ceil((entry.resetAt - now) / 1000);
+    res.setHeader('Retry-After', retryAfter);
+    return res.status(429).json({ error: '请求过于频繁，请稍后重试', retryAfter });
+  }
+  next();
+});
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, entry] of apiRequestCounts) if (entry.resetAt <= now) apiRequestCounts.delete(ip);
+}, apiRateWindow).unref();
+
 // An Agent credential is valid only for this restricted router, never for the editor.
 app.use('/api/agent/v1', express.json({ limit: '64kb' }), (req, res, next) => importService.agent(req, res, next));
 app.use(express.json({ limit: '10mb' }));
@@ -80,7 +132,7 @@ app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.ht
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 app.get(['/view','/canbox'], (req, res) => res.sendFile(path.join(__dirname, 'view.html')));
 app.get('/view.webmanifest', (req, res) => res.json({ name:'Pocket OS 只读看板', short_name:'排期看板', start_url:'/view', scope:'/view', display:'standalone', theme_color:'#FAF7F2', background_color:'#FAF7F2', icons:[{src:'/icon-192.png',sizes:'192x192',type:'image/png'},{src:'/icon-512.png',sizes:'512x512',type:'image/png'}] }));
-for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js','sync-merge.js'])
+for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js','sync-merge.js','draft-store.js'])
   app.get('/' + file, (req, res) => res.sendFile(path.join(__dirname, file)));
 app.get('/manifest.json', (req, res) => res.sendFile(path.join(__dirname, 'manifest.json')));
 app.get('/icon-192.png', (req, res) => res.sendFile(path.join(__dirname, 'icon-192.png')));
@@ -97,7 +149,7 @@ app.get('/schedule.js', (req, res) => res.sendFile(path.join(__dirname, 'schedul
 
 // ── 初始化目录结构 ──
 if (!fsSync.existsSync(DATA_DIR)) fsSync.mkdirSync(DATA_DIR, { recursive: true });
-if (!fsSync.existsSync(TOPICS_DIR)) fsSync.mkdirSync(TOPICS_DIR, { recursive: true });
+const backupStore = new BackupStore(DATA_DIR, atomicWrite);
 
 // 迁移旧版单文件 → 分文件存储
 async function migrateFromLegacy() {
@@ -117,6 +169,9 @@ async function migrateFromLegacy() {
     }
     const appState = { version: BUILD_VERSION, lastModified: data.lastModified, settings: sanitizeSettings(data.settings || { theme: 'beige-light' }) };
     if (!fsSync.existsSync(APP_STATE_FILE)) {
+      if (typeof data.settings?.apiKey === 'string' && data.settings.apiKey && !await readPublicKeyDigest()) {
+        await atomicWrite(PUBLIC_API_KEY_FILE, { digest: publicKeyDigest(data.settings.apiKey) });
+      }
       await fs.writeFile(APP_STATE_FILE, JSON.stringify(appState, null, 2));
     }
     await fs.rename(LEGACY_DATA_FILE, LEGACY_DATA_FILE + '.bak');
@@ -197,21 +252,19 @@ async function readAppState() {
   try {
     const state = JSON.parse(await fs.readFile(APP_STATE_FILE, 'utf-8'));
     state.settings = sanitizeSettings(state.settings || {});
+    state.settingsVersion = settingsVersion(state);
+    state.settingsEpoch = settingsEpoch(state);
     return state;
   }
-  catch { return { version: BUILD_VERSION, lastModified: new Date().toISOString(), settings: { theme: 'beige-light' } }; }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return { version: BUILD_VERSION, lastModified: new Date().toISOString(), settings: { theme: 'beige-light' },
+      settingsVersion: 0, settingsEpoch: null };
+  }
 }
 
 async function readAllTopics() {
-  const topics = [];
-  try {
-    const files = await fs.readdir(TOPICS_DIR);
-    for (const f of files) {
-      if (!f.endsWith('.json')) continue;
-      try { topics.push(JSON.parse(await fs.readFile(path.join(TOPICS_DIR, f), 'utf-8'))); } catch {}
-    }
-  } catch {}
-  return topics;
+  return readTopicDirectory(TOPICS_DIR);
 }
 
 async function atomicWrite(filePath, data) {
@@ -346,18 +399,83 @@ app.delete('/api/topic/:id', async (req, res) => {
   }
 });
 
-// ── POST /api/settings — 保存设置 ──
+function validStepDefinition(step) {
+  return !!step && typeof step === 'object' && !Array.isArray(step) &&
+    typeof step.key === 'string' && /^[a-z0-9_-]{1,150}$/i.test(step.key) &&
+    typeof step.name === 'string' && step.name.length > 0 && step.name.length <= 200 &&
+    (step.color == null || (typeof step.color === 'string' && /^#[a-f0-9]{3}(?:[a-f0-9]{3})?$/i.test(step.color))) &&
+    (step.duration == null || Number.isFinite(step.duration));
+}
+function validStepDefinitions(steps) {
+  return Array.isArray(steps) && steps.length <= 200 && steps.every(validStepDefinition) &&
+    new Set(steps.map(step => step.key)).size === steps.length;
+}
+function validProjectTemplate(template) {
+  return !!template && typeof template.id === 'string' && /^[a-z0-9_-]{1,150}$/i.test(template.id) &&
+    typeof template.name === 'string' && template.name.length > 0 && template.name.length <= 200 &&
+    validStepDefinitions(template.steps) && Array.isArray(template.tasks) && template.tasks.length <= 200 &&
+    template.tasks.every(task => typeof task === 'string' && task.length <= 2_000);
+}
+function validCanboxConfig(config) {
+  if (!config || Array.isArray(config) || typeof config !== 'object' || typeof config.url !== 'string' ||
+      config.url.length > 2_048 || Object.hasOwn(config, 'password') ||
+      (config.allowSelfSigned !== undefined && typeof config.allowSelfSigned !== 'boolean')) return false;
+  try {
+    const url = new URL(config.url);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+  } catch { return false; }
+}
+const settingFields = {
+  theme: value => typeof value === 'string' && value.length <= 80,
+  stepDefs: validStepDefinitions,
+  projectTemplates: value => Array.isArray(value) && value.length <= 20 && value.every(validProjectTemplate) &&
+    new Set(value.map(template => template.id)).size === value.length,
+  canbox: validCanboxConfig
+};
+function settingsVersion(state) {
+  return Number.isSafeInteger(state.settingsVersion) && state.settingsVersion >= 0 ? state.settingsVersion : 0;
+}
+function settingsEpoch(state) {
+  return typeof state.settingsEpoch === 'string' ? state.settingsEpoch : null;
+}
+function sameSetting(before, after) {
+  return isDeepStrictEqual(before ?? null, after ?? null);
+}
+
+// Each changed field carries its original value. Older disjoint edits can merge under the write lock.
 app.post('/api/settings', async (req, res) => {
   try {
-    const appState = await withMutationLock(async () => {
+    const { settingsVersion: version, settingsEpoch: epoch, changes } = req.body || {};
+    if (!Number.isSafeInteger(version) || version < 0 || (epoch !== null && typeof epoch !== 'string') ||
+        !changes || Array.isArray(changes) || typeof changes !== 'object' || !Object.keys(changes).length) {
+      return res.status(400).json({ error: '设置请求缺少改动或版本，请刷新页面后重试' });
+    }
+    const entries = Object.entries(changes);
+    if (entries.some(([key, entry]) => !Object.hasOwn(settingFields, key) || !entry ||
+      !Object.hasOwn(entry, 'before') || !settingFields[key](entry.value))) {
+      return res.status(400).json({ error: '设置字段或格式无效' });
+    }
+    const result = await withMutationLock(async () => {
       const state = await readAppState();
-      state.settings = sanitizeSettings(req.body);
-      state.lastModified = new Date().toISOString();
-      await atomicWrite(APP_STATE_FILE, state);
-      return state;
+      const staleEpoch = epoch !== state.settingsEpoch || version > state.settingsVersion;
+      const conflicts = entries.filter(([key, { before, value }]) =>
+        staleEpoch || (!sameSetting(state.settings[key], before) && !sameSetting(state.settings[key], value))
+      ).map(([key]) => key);
+      if (conflicts.length) return { state, conflicts };
+      const changed = entries.some(([key, { value }]) => !sameSetting(state.settings[key], value));
+      if (changed) {
+        state.settings = sanitizeSettings({ ...state.settings, ...Object.fromEntries(entries.map(([key, entry]) => [key, entry.value])) });
+        state.settingsVersion += 1;
+        state.lastModified = new Date().toISOString();
+        await atomicWrite(APP_STATE_FILE, state);
+      }
+      return { state, changed };
     });
-    broadcastSSE('settings-update', { lastModified: appState.lastModified });
-    res.json({ success: true });
+    const { settings, settingsVersion, settingsEpoch, lastModified } = result.state;
+    const snapshot = { settings, settingsVersion, settingsEpoch };
+    if (result.conflicts) return res.status(409).json({ ...snapshot, conflicts: result.conflicts, error: '设置已在其他页面修改，请核对' });
+    if (result.changed) broadcastSSE('settings-update', { lastModified, settingsVersion, settingsEpoch });
+    res.json({ success: true, ...snapshot });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -366,72 +484,62 @@ app.post('/api/settings', async (req, res) => {
 // ── POST /api/data — 全量保存（兼容旧前端 + 导入）──
 app.post('/api/data', async (req, res) => {
   try {
-    const payload = req.body;
-    if (!payload || !Array.isArray(payload.topics)) {
-      return res.status(400).json({ success: false, error: 'topics must be an array' });
-    }
-    const seen = new Set();
-    for (const topic of payload.topics) {
-      if (!topic || !isValidTopicId(topic.id) || seen.has(topic.id)) {
-        return res.status(400).json({ success: false, error: `invalid or duplicate topic id: ${topic?.id || ''}` });
-      }
-      seen.add(topic.id);
-    }
-
-    const lastModified = new Date().toISOString();
-    const appState = {
-      version: BUILD_VERSION,
-      lastModified,
-      settings: sanitizeSettings(payload.settings || { theme: 'beige-light' })
-    };
-
-    await withMutationLock(async () => {
+    const topics = topicsForRestore(req.body);
+    const settings = sanitizeSettings(settingsForRestore(req.body.settings));
+    const state = await withMutationLock(async () => {
+      await backupStore.recover();
+      const previous = await backupStore.currentState();
       const syncEpoch = crypto.randomUUID();
-      const stageDir = path.join(DATA_DIR, `.topics-import-${crypto.randomUUID()}`);
-      const backupDir = path.join(DATA_DIR, `.topics-backup-${crypto.randomUUID()}`);
-      await fs.mkdir(stageDir, { recursive: true });
-      try {
-        for (const topic of payload.topics) {
-          // 恢复后使用新的版本纪元，确保仍打开旧页面的设备无法覆盖刚恢复的数据。
-          const saved = { ...topic, _version: Math.max(Date.now(), (Number(topic._version) || 0) + 1), _syncEpoch: syncEpoch, updatedAt: lastModified };
-          await fs.writeFile(path.join(stageDir, `${topic.id}.json`), JSON.stringify(saved, null, 2));
-        }
-        await fs.rename(TOPICS_DIR, backupDir);
-        try {
-          await fs.rename(stageDir, TOPICS_DIR);
-          await atomicWrite(APP_STATE_FILE, appState);
-          await fs.rm(backupDir, { recursive: true, force: true });
-        } catch (err) {
-          await fs.rm(TOPICS_DIR, { recursive: true, force: true }).catch(() => {});
-          await fs.rename(backupDir, TOPICS_DIR).catch(() => {});
-          throw err;
-        }
-      } finally {
-        await fs.rm(stageDir, { recursive: true, force: true }).catch(() => {});
-      }
+      const timestamp = Date.now();
+      const nextState = { version: BUILD_VERSION, lastModified: new Date(timestamp).toISOString(), settings,
+        settingsVersion: settingsVersion(previous || {}) + 1, settingsEpoch: syncEpoch };
+      const nextTopics = topics.map(topic => ({ ...topic, _version: timestamp, _syncEpoch: syncEpoch,
+        updatedAt: typeof topic.updatedAt === 'string' && Number.isFinite(Date.parse(topic.updatedAt))
+          ? topic.updatedAt : nextState.lastModified }));
+      await backupStore.replace(nextTopics, nextState, previous);
+      return nextState;
     });
 
-    broadcastSSE('full-sync', { lastModified, topicCount: payload.topics.length });
-    res.json({ success: true, message: '备份已完整恢复', lastModified, topicCount: payload.topics.length });
+    broadcastSSE('full-sync', { lastModified: state.lastModified, topicCount: topics.length });
+    res.json({ success: true, message: '备份已完整恢复', lastModified: state.lastModified, topicCount: topics.length,
+      settingsEpoch: state.settingsEpoch });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, error: err.message });
+  }
+});
+
+function sanitizeSettings(settings) {
+  const clean = settings && typeof settings === 'object' && !Array.isArray(settings) ? JSON.parse(JSON.stringify(settings)) : {};
+  delete clean.apiKey;
+  if (clean.canbox && typeof clean.canbox === 'object') delete clean.canbox.password;
+  return clean;
+}
+
+function sendBackup(res, state, topics, label, at = new Date().toISOString()) {
+  // Never produce an apparently successful backup that cannot be restored.
+  topicsForRestore({ topics });
+  const settings = sanitizeSettings(settingsForRestore(state?.settings ?? { theme: 'beige-light' }));
+  const data = { version: state?.version || BUILD_VERSION, lastModified: state?.lastModified || at, settings, topics };
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', `attachment; filename="pocket-os-${label}-${at.slice(0,10)}.json"`);
+  res.send(JSON.stringify(data, null, 2));
+}
+
+// ── GET /api/export — 导出服务器已保存的完整 JSON ──
+app.get('/api/export', async (req, res) => {
+  try {
+    const [state, topics] = await withMutationLock(() => Promise.all([backupStore.currentState(), readAllTopics()]));
+    sendBackup(res, state, topics, 'backup');
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-function sanitizeSettings(settings) {
-  const clean = settings && typeof settings === 'object' ? JSON.parse(JSON.stringify(settings)) : {};
-  if (clean.canbox) delete clean.canbox.password;
-  return clean;
-}
-
-// ── GET /api/export — 导出 JSON ──
-app.get('/api/export', async (req, res) => {
+app.get('/api/backups/pre-restore', async (req, res) => {
   try {
-    const [appState, topics] = await withMutationLock(() => Promise.all([readAppState(), readAllTopics()]));
-    const data = { ...appState, topics };
-    res.setHeader('Content-Type', 'application/json');
-    res.setHeader('Content-Disposition', `attachment; filename="pocket-os-backup-${new Date().toISOString().slice(0,10)}.json"`);
-    res.send(JSON.stringify(data, null, 2));
+    const snapshot = await withMutationLock(() => backupStore.previous());
+    if (!snapshot) return res.status(404).json({ error: '尚无恢复前快照' });
+    sendBackup(res, snapshot.state, snapshot.topics, 'pre-restore', snapshot.createdAt);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -551,26 +659,48 @@ app.get('/api/system', (req, res) => {
 });
 
 // ── 公开只读 API ──
+const publicKeyDigest = key => crypto.createHash('sha256').update(key).digest('hex');
+async function readPublicKeyDigest() {
+  try {
+    const { digest } = JSON.parse(await fs.readFile(PUBLIC_API_KEY_FILE, 'utf-8'));
+    return typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) ? digest : null;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  }
+}
+async function migrateLegacyPublicApiKey() {
+  try {
+    const state = JSON.parse(await fs.readFile(APP_STATE_FILE, 'utf-8'));
+    if (typeof state.settings?.apiKey !== 'string' || !state.settings.apiKey) return;
+    if (!await readPublicKeyDigest()) await atomicWrite(PUBLIC_API_KEY_FILE, { digest: publicKeyDigest(state.settings.apiKey) });
+    state.settings = sanitizeSettings(state.settings);
+    await atomicWrite(APP_STATE_FILE, state);
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error('旧版开放 API 凭证迁移失败:', error.message);
+  }
+}
 async function checkApiKey(req, res, next) {
-  const key = req.query.key || req.headers['x-api-key'] || '';
-  const appState = await readAppState();
-  const storedKey = appState?.settings?.apiKey || '';
-  if (!storedKey) return res.status(403).json({ error: 'API Key 未设置，请在 Pocket OS 设置中生成' });
-  if (key !== storedKey) return res.status(401).json({ error: 'API Key 无效' });
-  next();
+  try {
+    const key = req.headers['x-api-key'] || req.query.key || '';
+    const digest = await readPublicKeyDigest();
+    if (!digest) return res.status(403).json({ error: 'API Key 未设置，请在 Pocket OS 设置中生成' });
+    if (typeof key !== 'string' || !crypto.timingSafeEqual(Buffer.from(publicKeyDigest(key), 'hex'), Buffer.from(digest, 'hex'))) {
+      return res.status(401).json({ error: 'API Key 无效' });
+    }
+    next();
+  } catch (error) { next(error); }
 }
 
 // 生成 API Key
+app.get('/api/settings/apikey', async (req, res, next) => {
+  try { res.json({ configured: !!await readPublicKeyDigest() }); }
+  catch (error) { next(error); }
+});
 app.post('/api/settings/apikey', express.json(), async (req, res) => {
   try {
     const key = 'pk_' + crypto.randomBytes(24).toString('base64url');
-    await withMutationLock(async () => {
-      const appState = await readAppState();
-      if (!appState.settings) appState.settings = {};
-      appState.settings.apiKey = key;
-      appState.lastModified = new Date().toISOString();
-      await atomicWrite(APP_STATE_FILE, appState);
-    });
+    await withMutationLock(() => atomicWrite(PUBLIC_API_KEY_FILE, { digest: publicKeyDigest(key) }));
     res.json({ success: true, apiKey: key });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -645,81 +775,15 @@ process.on('uncaughtException', (error) => {
   // 不退出进程，继续运行
 });
 
-// ── 安全头部 ──
-app.use((req, res, next) => {
-  // CSP 头部 - 允许 CDN 和内联脚本
-  res.setHeader('Content-Security-Policy', 
-    "default-src 'self'; " +
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com; " +
-    "style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://fonts.googleapis.com; " +
-    "font-src 'self' https://fonts.gstatic.com; " +
-    "img-src 'self' data: blob:; " +
-    "connect-src 'self'"
-  );
-  // 其他安全头部
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
-  res.setHeader('X-XSS-Protection', '1; mode=block');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  next();
-});
-
-// ── 全局 API 速率限制 ──
-const apiRateLimit = new Map();
-const API_RATE_WINDOW = 60000; // 1 分钟
-const API_RATE_MAX = 100; // 每分钟最大请求数
-
-function checkApiRateLimit(ip) {
-  const now = Date.now();
-  const entry = apiRateLimit.get(ip);
-  
-  if (!entry || now > entry.resetAt) {
-    apiRateLimit.set(ip, { count: 1, resetAt: now + API_RATE_WINDOW });
-    return { remaining: API_RATE_MAX - 1, resetAt: now + API_RATE_WINDOW };
-  }
-  
-  if (entry.count >= API_RATE_MAX) {
-    const retryAfter = Math.ceil((entry.resetAt - now) / 1000);
-    return { error: true, retryAfter };
-  }
-  
-  entry.count++;
-  return { remaining: API_RATE_MAX - entry.count, resetAt: entry.resetAt };
-}
-
-// 应用速率限制到 API 路由
-app.use('/api/', (req, res, next) => {
-  const ip = req.ip || req.socket.remoteAddress;
-  const rateResult = checkApiRateLimit(ip);
-  
-  if (rateResult.error) {
-    res.setHeader('Retry-After', rateResult.retryAfter);
-    return res.status(429).json({ 
-      error: '请求过于频繁，请稍后重试',
-      retryAfter: rateResult.retryAfter 
-    });
-  }
-  
-  res.setHeader('X-RateLimit-Limit', API_RATE_MAX);
-  res.setHeader('X-RateLimit-Remaining', rateResult.remaining);
-  res.setHeader('X-RateLimit-Reset', Math.ceil(rateResult.resetAt / 1000));
-  next();
-});
-
-// ── 定期清理速率限制缓存 ──
-setInterval(() => {
-  const now = Date.now();
-  for (const [ip, entry] of apiRateLimit) {
-    if (now > entry.resetAt) apiRateLimit.delete(ip);
-  }
-}, 60000); // 每分钟清理一次
-
 // ── 启动 ──
-migrateFromLegacy().then(() => {
+backupStore.initialize().then(migrateFromLegacy).then(migrateLegacyPublicApiKey).then(() => {
   app.listen(PORT, () => {
     console.log(`\n  ✨ Pocket OS v${BUILD_VERSION} 已启动`);
     console.log(`  ➜ 本地访问: http://localhost:${PORT}`);
     console.log(`  ➜ 数据目录: ${DATA_DIR}`);
     console.log(`  ➜ 多点同步: 已启用 (SSE + 分文件存储)\n`);
   });
+}).catch(error => {
+  console.error('启动前数据检查失败：', error.message);
+  process.exit(1);
 });

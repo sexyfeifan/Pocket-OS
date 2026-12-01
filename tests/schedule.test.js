@@ -5,12 +5,23 @@ const path = require('node:path');
 const vm = require('node:vm');
 const schedule = require('../schedule');
 
+function memoryStorage() {
+  const entries = new Map();
+  return {
+    get length() { return entries.size; },
+    key: index => [...entries.keys()][index] ?? null,
+    setItem: (key, value) => entries.set(String(key), String(value)),
+    getItem: key => entries.get(key) ?? null,
+    removeItem: key => entries.delete(key)
+  };
+}
+
 // Run the actual frontend handlers against isolated data; no real server or user data.
-function app() {
+function app({ storage = memoryStorage(), session = memoryStorage(), navigation = 'navigate' } = {}) {
   const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
   const code = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)]
     .map(m => m[1]).find(s => s.includes('const CATEGORIES'));
-  const elements = new Map(), storage = new Map();
+  const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, { value: '', innerHTML: '', textContent: '', dataset: {},
       style: {}, classList: { add() {}, remove() {}, toggle() {} }, focus() {}, select() {}, contains() {return false;}, showModal() {this.open=true;}, close() {this.open=false;}, querySelectorAll: () => [] });
@@ -26,13 +37,14 @@ function app() {
     };
   }
   const context = vm.createContext({ console, PocketSchedule: schedule, PocketWorkflow: require('../workflow'),
-    PocketSyncMerge: require('../sync-merge'), structuredClone,
-    setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame() {},
+    PocketSyncMerge: require('../sync-merge'), PocketDraftStore: require('../draft-store'), structuredClone,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, requestAnimationFrame() {},
     document: { addEventListener() {}, removeEventListener() {}, activeElement: null,
       getElementById: element, querySelector: () => element('query'), querySelectorAll: () => [],
       createElement, body: { appendChild: node => elements.set(node.id, node) } },
     window: { addEventListener() {}, innerWidth: 1200 }, navigator: { userAgent: 'test' },
-    localStorage: { setItem: (k, v) => storage.set(k, v), getItem: k => storage.get(k) || null },
+    localStorage: storage, sessionStorage: session,
+    performance: {getEntriesByType: () => [{type: navigation}]},
     confirm: () => true, alert() {}, fetch: async () => ({ ok: true, json: async () => ({ _version: 1 }) })
   });
   const workbench = fs.readFileSync(path.join(__dirname,'..','workbench.js'),'utf8');
@@ -154,15 +166,18 @@ test('日历放置可与其他节点重叠，不推挤前后节点；保留拍�
 
 test('拖动第二拍摄段只移动所选段，支持自定义节点，禁止跨项目误放', () => {
   const a = app(), before = a.data();
-  a.run("dragData={topicId:'test',stepKey:'shoot',rangeIndex:1}; ganttDrop({preventDefault(){},currentTarget:{classList:{remove(){}}}},'test','2026-09-10')");
+  startGanttDrag(a, 'shoot', 1);
+  dropGanttNode(a, 'test', '2026-09-10');
   const after = a.data();
   assert.deepEqual(after.productionSteps[1].segments[0], before.productionSteps[1].segments[0]);
   assert.equal(after.productionSteps[1].segments[1].start, '2026-09-10');
   assert.deepEqual(after.productionSteps.filter(s => s.key !== 'shoot'), before.productionSteps.filter(s => s.key !== 'shoot'));
-  a.run("dragData={topicId:'test',stepKey:'custom_review'}; ganttDrop({preventDefault(){},currentTarget:{classList:{remove(){}}}},'test','2026-09-20')");
+  startGanttDrag(a, 'custom_review');
+  dropGanttNode(a, 'test', '2026-09-20');
   assert.equal(a.data().productionSteps[3].startDate, '2026-09-20');
   const snapshot = a.data();
-  a.run("dragData={topicId:'test',stepKey:'script'}; ganttDrop({preventDefault(){},currentTarget:{classList:{remove(){}}}},'another','2026-09-20')");
+  startGanttDrag(a, 'script');
+  dropGanttNode(a, 'another', '2026-09-20');
   assert.deepEqual(a.data(), snapshot);
 });
 
@@ -202,7 +217,7 @@ test('节点可任意顺序完成；删除和排序在重新加载时不会还�
   assert.equal(a.data().productionSteps.find(s => s.key === 'custom_review').done, true);
   const saved = a.data();
   a.context.fetch = async () => ({ ok: true, json: async () => ({topics:[saved],settings:{}}) });
-  a.run('localStorage.setItem("pocket_os_pending", "{}")');
+  a.run('localStorage.removeItem(_browserDraftStore.ownKey)');
   await a.run('loadData()');
   assert.deepEqual(a.data().productionSteps, saved.productionSteps);
 });
@@ -334,12 +349,12 @@ test('刷新能用保存在草稿中的基线合并独立修改，跨恢复纪�
   a.context.fetch = async () => reply({ topics: [base] });
   await a.run('loadData()');
   a.run("commitTitle('test','未保存的新名称')");
-  const pending = a.context.localStorage.getItem('pocket_os_pending');
-  assert.equal(JSON.parse(pending).bases[0].title, base.title);
+  a.run('persistLocalDraft(true)');
+  const pending = a.run('_browserDraftStore.current()');
+  assert.equal(pending.payload.bases[0].title, base.title);
 
   const remote = {...base, _version: 2, notes: {'2026-09-08': '服务器备注'}};
-  const b = app();
-  b.context.localStorage.setItem('pocket_os_pending', pending);
+  const b = app({storage: a.context.localStorage, session: a.context.sessionStorage, navigation: 'reload'});
   b.context.fetch = async () => reply({topics: [remote]});
   await b.run('loadData()');
   assert.equal(b.data().title, '未保存的新名称');
@@ -347,13 +362,73 @@ test('刷新能用保存在草稿中的基线合并独立修改，跨恢复纪�
   assert.equal(b.run('_dirtyTopics.size'), 1);
 
   const c = app();
-  c.context.localStorage.setItem('pocket_os_pending', pending);
   c.context.fetch = async () => reply({topics: [{...remote, _syncEpoch:'backup-restore'}]});
-  await c.run('loadData()');
+  c.context.recovery = pending;
+  await c.run('loadData(recovery)');
   assert.equal(c.run('_topicConflicts.size'), 1);
   assert.equal(c.run('_dirtyTopics.size'), 0);
   assert.equal(c.data().title, '未保存的新名称');
   assert.match(c.run('projectEditorHtml(appState.topics[0])'), /本机草稿另存为新项目/);
+});
+
+test('干净标签页不会清掉另一个标签页草稿；复制或重载新标签不会重放活跃草稿', async () => {
+  const storage = memoryStorage();
+  const a = app({ storage });
+  const base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  a.run("commitTitle('test','标签 A 的草稿')");
+  const originalKey = a.run('_browserDraftStore.ownKey');
+  const duplicateSession = memoryStorage();
+  for (let i = 0; i < a.context.sessionStorage.length; i++) {
+    const key = a.context.sessionStorage.key(i);
+    duplicateSession.setItem(key, a.context.sessionStorage.getItem(key));
+  }
+  const b = app({ storage, session: duplicateSession, navigation: 'reload' });
+  b.context.fetch = async () => reply({ topics: [base] });
+  await b.run('loadData()');
+  b.run('persistLocalDraft(true)');
+  assert.equal(b.data().title, base.title);
+  assert.equal(b.run('_dirtyTopics.size'), 0);
+  assert.equal(JSON.parse(storage.getItem(originalKey)).payload.topics[0].title, '标签 A 的草稿');
+  a.run('persistLocalDraft(true)');
+  const refreshed = app({ storage, session: a.context.sessionStorage, navigation: 'reload' });
+  refreshed.context.fetch = async () => reply({ topics: [base] });
+  await refreshed.run('loadData()');
+  assert.equal(refreshed.data().title, '标签 A 的草稿');
+  assert.equal(refreshed.run('_dirtyTopics.size'), 1);
+  assert.equal(storage.getItem(originalKey), null);
+});
+
+test('普通设置只提交被修改字段，同一字段冲突保留到人工确认', async () => {
+  const a = app(), base = a.data(), requests = [];
+  const start = { topics: [base], settingsVersion: 3, settingsEpoch: null,
+    settings: { theme: 'beige-light', projectTemplates: [{ id: 'old' }] } };
+  a.context.fetch = async (url, options) => {
+    if (url === '/api/data') return reply(start);
+    assert.equal(url, '/api/settings');
+    requests.push(JSON.parse(options.body));
+    return requests.length === 1
+      ? reply({...start, settingsVersion: 4, settings: { theme: 'server-theme', projectTemplates: [{ id: 'old' }] }}, 409)
+      : reply({...start, settingsVersion: 5, settings: { theme: 'local-theme', projectTemplates: [{ id: 'old' }] }});
+  };
+  await a.run('loadData()');
+  a.run("appState.settings.theme='local-theme';markSettingsDirty('theme');saveData()");
+  await a.run('flushSave()');
+  assert.deepEqual(requests[0], {settingsVersion:3,settingsEpoch:null,changes:{theme:{before:'beige-light',value:'local-theme'}}});
+  assert.equal(a.run('appState.settings.theme'), 'local-theme');
+  assert.equal(a.run('hasWritableSettings()'), false);
+  await a.run('flushSave()');
+  assert.equal(requests.length, 1);
+  a.run('openSettingsConflict()');
+  const dialog = a.element('settings-conflict-dialog');
+  assert.match(dialog.innerHTML, /server-theme/);
+  dialog.querySelectorAll = () => [{ dataset: {setting:'theme'}, value:'local' }];
+  a.run('applySettingsConflict()');
+  await a.run('flushSave()');
+  assert.deepEqual(requests[1], {settingsVersion:4,settingsEpoch:null,changes:{theme:{before:'server-theme',value:'local-theme'}}});
+  assert.equal(a.run('_settingsDirty'), false);
+  assert.equal(a.run('appState.settings.projectTemplates[0].id'), 'old');
 });
 
 test('SSE 判断远端已删除时保留本机草稿，另存使用不同的项目 ID', async () => {
@@ -423,4 +498,123 @@ test('从色块中部拖动保持抓取偏移，覆盖其他色块也可独立�
   // CELL_W is 80: a grab one day into the block lands on Sep 13, so its start is Sep 12.
   assert.equal(a.data().productionSteps[2].startDate, '2026-09-12');
   assert.deepEqual(a.data().productionSteps.filter(s=>s.key!=='acopy'), before.productionSteps.filter(s=>s.key!=='acopy'));
+});
+
+function startGanttDrag(a, key, rangeIndex = 0) {
+  a.run(`ganttDragStart({clientX:0,currentTarget:{getBoundingClientRect(){return {left:0}},classList:{add(){}}}},'test',${JSON.stringify(key)},${rangeIndex})`);
+}
+
+function dropGanttNode(a, id, date) {
+  a.run(`ganttDrop({preventDefault(){},currentTarget:{classList:{remove(){}}}},${JSON.stringify(id)},${JSON.stringify(date)})`);
+}
+
+function startGanttResize(a) {
+  const block = { style: { left: '2px', width: '156px', visibility: '' } };
+  a.context.resizePreviewBlock = block;
+  a.run("ganttResizeStart({button:0,clientX:0,preventDefault(){},stopPropagation(){},currentTarget:{closest(){return resizePreviewBlock}}},'test','script','right','2026-09-01','2026-09-30')");
+  return block.style;
+}
+
+async function syncGanttTopic(a, topic) {
+  a.context.fetch = async () => reply({ topics: [topic] });
+  await a.run("_sseSource={};refreshSyncedTopics(_sseSource,{id:'test'})");
+}
+
+test('甘特缩放预览只移动色块，收到同节点新排期后拒绝保存旧日期', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  const before = a.data(), style = startGanttResize(a);
+  a.run('ganttResizeMove({clientX:CELL_W*2})');
+  assert.equal(style.width, '316px');
+  assert.deepEqual(a.data(), before);
+  assert.equal(a.run('_dirtyTopics.size'), 0);
+
+  const remote = structuredClone(before);
+  remote._version = 2;
+  schedule.setRanges(remote.productionSteps[0], [{ start:'2026-09-10', end:'2026-09-12' }]);
+  await syncGanttTopic(a, remote);
+  a.run('ganttResizeMove({clientX:CELL_W*3}); ganttResizeEnd()');
+  assert.equal(style.width, '156px');
+  assert.deepEqual(a.data().productionSteps[0], remote.productionSteps[0]);
+  assert.equal(a.data()._version, 2);
+  assert.equal(a.run('_dirtyTopics.size'), 0);
+});
+
+test('甘特缩放可用 Escape 取消，非法范围和未移动也不生成排期变更', () => {
+  const a = app(), before = a.data(), style = startGanttResize(a);
+  a.run("ganttResizeMove({clientX:CELL_W*2}); ganttResizeEscape({key:'Escape',preventDefault(){},stopImmediatePropagation(){}}); ganttResizeEnd()");
+  assert.equal(style.width, '156px');
+  startGanttResize(a);
+  a.run('ganttResizeMove({clientX:-CELL_W*2}); ganttResizeEnd()');
+  startGanttResize(a);
+  a.run('ganttResizeEnd()');
+  assert.deepEqual(a.data(), before);
+  assert.equal(a.run('scheduleHistory.has("test")'), false);
+  assert.equal(a.run('_dirtyTopics.size'), 0);
+});
+
+test('拖动中的拍摄段在另一设备插入一段后停止，避免按旧索引移动另一段', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  startGanttDrag(a, 'shoot', 1);
+
+  const remote = structuredClone(a.data());
+  remote._version = 2;
+  schedule.setRanges(remote.productionSteps[1], [{ start:'2026-09-01', end:'2026-09-01' }, ...schedule.ranges(remote.productionSteps[1])]);
+  await syncGanttTopic(a, remote);
+  dropGanttNode(a, 'test', '2026-09-20');
+  assert.deepEqual(a.data().productionSteps[1], remote.productionSteps[1]);
+  assert.equal(a.run('_dirtyTopics.size'), 0);
+});
+
+test('甘特缩放保留不同节点的同步修改，撤销只还原本次改动的日期', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  const before = a.data();
+  startGanttResize(a);
+  a.run('ganttResizeMove({clientX:CELL_W*2})');
+
+  const remote = structuredClone(before);
+  remote._version = 2;
+  schedule.setRanges(remote.productionSteps[2], [{ start:'2026-09-25', end:'2026-09-26' }]);
+  await syncGanttTopic(a, remote);
+  a.run('ganttResizeEnd()');
+  assert.equal(a.data().productionSteps[0].endDate, '2026-09-04');
+  assert.deepEqual(a.data().productionSteps[2], remote.productionSteps[2]);
+
+  a.context.fetch = async (url, options) => {
+    const submitted = JSON.parse(options.body);
+    assert.equal(submitted._version, 2);
+    return reply({ topic: { ...submitted, _version: 3 } });
+  };
+  await a.run('flushSave()');
+  const latest = { ...a.data(), _version: 4, notes: { '2026-09-08': '确认备用机位' } };
+  latest.productionSteps[0].name = '拍摄脚本';
+  schedule.setRanges(latest.productionSteps[2], [{ start:'2026-09-27', end:'2026-09-28' }]);
+  await syncGanttTopic(a, latest);
+  a.run("undoSchedule('test')");
+  assert.equal(a.data().productionSteps[0].endDate, before.productionSteps[0].endDate);
+  assert.equal(a.data().productionSteps[0].name, latest.productionSteps[0].name);
+  assert.deepEqual(a.data().productionSteps[2], latest.productionSteps[2]);
+  assert.deepEqual(a.data().notes, latest.notes);
+});
+
+test('服务器再次调整被移动的同一节点后，撤销保留服务器排期', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  startGanttDrag(a, 'acopy');
+  dropGanttNode(a, 'test', '2026-09-15');
+  a.context.fetch = async (url, options) => reply({ topic: { ...JSON.parse(options.body), _version: 2 } });
+  await a.run('flushSave()');
+
+  const remote = { ...a.data(), _version: 3 };
+  schedule.setRanges(remote.productionSteps[2], [{ start:'2026-09-18', end:'2026-09-19' }]);
+  await syncGanttTopic(a, remote);
+  a.run("undoSchedule('test')");
+  assert.deepEqual(a.data().productionSteps[2], remote.productionSteps[2]);
+  assert.equal(a.run('_dirtyTopics.size'), 0);
 });

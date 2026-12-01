@@ -181,12 +181,17 @@
         导入恢复
       </button>
       <input type="file" id="import-file" accept=".json" class="file-input-hidden" onchange="importData(event)">
+      <button type="button" onclick="exportData(true)" class="w-full py-1.5 text-xs text-coffee-light hover:text-coffee border border-beige-300 rounded-lg hover:bg-beige-200 transition-colors">
+        下载上次恢复前快照
+      </button>
     </div>
     <button id="sync-calendar" type="button" class="w-full py-1.5 text-xs text-coffee-light hover:text-coffee border border-beige-300 rounded-lg hover:bg-beige-200 transition-colors flex items-center justify-center gap-1">
       <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"/></svg>
       导出日历
     </button>
     <button data-save-status onclick="flushSave()" class="px-3 py-2 text-xs text-sage-text" aria-live="polite">已保存</button>
+    <button id="review-settings-conflict" type="button" onclick="openSettingsConflict()" class="px-3 py-2 text-xs text-brand" hidden>处理设置冲突</button>
+    <button id="recover-browser-drafts" type="button" onclick="openBrowserDrafts()" class="px-3 py-2 text-xs text-brand" hidden>恢复本机草稿</button>
     <a href="/view" target="_blank" rel="noopener" class="block px-3 py-2 text-sm text-brand">打开只读看板 ↗</a>
     <p id="viewer-access-note" class="px-3 pb-2 text-xs text-coffee-light"></p>
     <div id="system-info" class="px-3 py-2 border-t border-beige-200 text-xs text-coffee-light space-y-0.5"></div>
@@ -306,9 +311,9 @@
 
         <div class="border-t border-beige-200 pt-4 mt-4">
           <h4 class="text-sm font-semibold text-coffee mb-2">开放 API</h4>
-          <p class="text-xs text-coffee-light mb-2">生成 API Key 后，外部程序可通过只读 API 访问项目数据。</p>
+          <p class="text-xs text-coffee-light mb-2">生成 API Key 后，外部程序可通过只读 API 访问项目数据。请保存新凭证，重新生成会使旧凭证失效。</p>
           <div class="flex items-center gap-2">
-            <button onclick="generateApiKey()" class="text-xs text-brand border border-brand rounded-lg px-3 py-1.5 hover:bg-brand hover:text-white transition-colors">生成 API Key</button>
+            <button id="generate-public-api-key" onclick="generateApiKey()" class="text-xs text-brand border border-brand rounded-lg px-3 py-1.5 hover:bg-brand hover:text-white transition-colors">生成 API Key</button>
             <span id="api-key-display" class="text-xs text-coffee font-mono"></span>
           </div>
         </div>
@@ -458,6 +463,7 @@
 
   <script src="/schedule.js"></script>
   <script src="/sync-merge.js"></script>
+  <script src="/draft-store.js"></script>
   <script src="/workflow.js"></script>
   <script src="/workbench.js"></script>
   <script src="/editor.js"></script>
@@ -675,17 +681,42 @@
 
   const scheduleHistory = new Map();
   function scheduleSnapshot(topic) { return JSON.parse(JSON.stringify({ productionSteps: topic.productionSteps, publishDate: topic.publishDate || '' })); }
-  function rememberSchedule(topic, snapshot = scheduleSnapshot(topic)) {
+  const scheduleFields = ['startDate', 'endDate', 'segments', 'duration', 'cleared', 'skipped', 'delayed', '_prevStart', '_prevEnd'];
+  function stepSchedule(step) {
+    return step && Object.fromEntries(scheduleFields.filter(key => Object.hasOwn(step, key)).map(key => [key, step[key]]));
+  }
+  function rememberSchedule(topic, before, after) {
+    const beforeSteps = new Map(before.productionSteps.map(step => [step.key, step]));
+    const afterSteps = new Map(after.productionSteps.map(step => [step.key, step]));
+    const order = [...beforeSteps.keys()];
+    const afterOrder = [...afterSteps.keys()];
+    const structureChanged = !PocketSyncMerge.same(order, afterOrder);
+    const changes = [];
+    for (const key of new Set([...order, ...afterOrder])) {
+      const earlier = beforeSteps.get(key), later = afterSteps.get(key);
+      if (!earlier || !later) changes.push({ key, before: earlier, after: later, structural: true });
+      else if (!PocketSyncMerge.same(stepSchedule(earlier), stepSchedule(later))) {
+        changes.push({ key, before: stepSchedule(earlier), after: stepSchedule(later) });
+      }
+    }
+    const publishChanged = before.publishDate !== after.publishDate;
+    if (!changes.length && !structureChanged && !publishChanged) return;
     const history = scheduleHistory.get(topic.id) || [];
-    history.push(snapshot); if (history.length > 30) history.shift();
+    history.push({
+      epoch: topic._syncEpoch, changes,
+      order: structureChanged ? { before: order, after: afterOrder } : null,
+      publish: publishChanged ? { before: before.publishDate, after: after.publishDate } : null
+    });
+    if (history.length > 30) history.shift();
     scheduleHistory.set(topic.id, history);
   }
   function changeSchedule(topic, change, detail, renderCard = true) {
     const before = scheduleSnapshot(topic);
     try { change(); syncPublishFromStep(topic); }
     catch (error) { Object.assign(topic, before); showToast(error.message, 'warn'); refreshScheduleViews(); return false; }
-    if (JSON.stringify(before) !== JSON.stringify(scheduleSnapshot(topic))) {
-      rememberSchedule(topic, before);
+    const after = scheduleSnapshot(topic);
+    if (!PocketSyncMerge.same(before, after)) {
+      rememberSchedule(topic, before, after);
       if (PocketWorkflow.diff(PocketWorkflow.snapshot(before), PocketWorkflow.snapshot(topic)).length) topic.scheduleConfirmed = false;
       markUpdated(topic); saveData(); logAction('step.update', topic.id, detail);
     }
@@ -694,15 +725,40 @@
   }
   function undoSchedule(id) {
     const topic = appState.topics.find(t => t.id === id);
-    const previous = scheduleHistory.get(id)?.pop();
-    if (!topic || !previous) return;
-    previous.productionSteps.forEach(step => {
-      const current = topic.productionSteps.find(s => s.key === step.key);
-      if (current) { step.done = current.done; step.name = current.name; step.color = current.color;
-        if(current.exception)step.exception=structuredClone(current.exception);else delete step.exception;
+    const history = scheduleHistory.get(id), entry = history?.at(-1);
+    if (!topic || !entry) return;
+    if (_topicConflicts.has(id)) { showToast('请先处理同步冲突，再撤销排期。', 'warn'); return; }
+    const current = new Map(topic.productionSteps.map(step => [step.key, step]));
+    const stale = topic._syncEpoch !== entry.epoch
+      || !!entry.order && !PocketSyncMerge.same([...current.keys()], entry.order.after)
+      || !!entry.publish && (topic.publishDate || '') !== entry.publish.after
+      || entry.changes.some(change => {
+        const step = current.get(change.key);
+        return !PocketSyncMerge.same(change.structural ? step : stepSchedule(step), change.after);
+      });
+    if (stale) {
+      history.pop();
+      showToast('这次操作涉及的排期已变化，无法撤销。可在排期变更记录中核对日期。', 'warn');
+      renderAll();
+      return;
+    }
+    const before = PocketWorkflow.snapshot(topic);
+    for (const change of entry.changes) {
+      if (!change.before) current.delete(change.key);
+      else if (change.structural) current.set(change.key, structuredClone(change.before));
+      else {
+        const step = current.get(change.key);
+        for (const field of scheduleFields) {
+          if (Object.hasOwn(change.before, field)) step[field] = structuredClone(change.before[field]);
+          else delete step[field];
+        }
       }
-    });
-    Object.assign(topic, previous); topic.scheduleConfirmed = false; markUpdated(topic); saveData();
+    }
+    if (entry.order) topic.productionSteps = entry.order.before.map(key => current.get(key));
+    if (entry.publish) topic.publishDate = entry.publish.before;
+    history.pop();
+    if (PocketWorkflow.diff(before, PocketWorkflow.snapshot(topic)).length || entry.publish) topic.scheduleConfirmed = false;
+    markUpdated(topic); saveData();
     logAction('step.update', id, { action: 'undo' }); renderAll();
   }
   function moveStepOrder(id, index, direction) {
@@ -768,8 +824,10 @@
     return topic;
   }
 
-  async function loadData() {
+  async function loadData(recovery = null) {
     const formerBases = new Map(_topicBases);
+    const draft = recovery || _browserDraftStore.current() || _browserDraftStore.fromReload();
+    const pending = draft?.payload || currentPendingDraft();
     let online = false;
     try {
       const res = await fetch('/api/data');
@@ -785,8 +843,7 @@
         if (cached) appState = JSON.parse(cached);
       } catch {}
     }
-    if (!appState.settings) appState.settings = {};
-    if (!appState.settings.stepDefs?.length) appState.settings.stepDefs = JSON.parse(JSON.stringify(DEFAULT_STEP_DEFS));
+    resetSettingsSync(appState);
     if (!Array.isArray(appState.topics)) appState.topics = [];
     _topicBases.clear();
     for (const topic of appState.topics) {
@@ -795,7 +852,6 @@
       else if (formerBases.has(topic.id)) _topicBases.set(topic.id, formerBases.get(topic.id));
     }
     try {
-      const pending = JSON.parse(localStorage.getItem('pocket_os_pending') || '{}');
       const pendingBases = new Map((pending.bases || []).map(topic => [topic.id, topic]));
       for (const draft of pending.topics || []) {
         const index = appState.topics.findIndex(t => t.id === draft.id);
@@ -811,10 +867,12 @@
           reconcileRemoteTopic(draft.id, server || null);
         } else markDirty(draft.id);
       }
-      if (pending.settings) { appState.settings = pending.settings; _settingsDirty = true; }
-      if (_dirtyTopics.size || _settingsDirty) saveData();
+      if (pending.settings) recoverSettingsDraft(pending.settings);
     } catch {}
-    persistLocalDraft();
+    const persisted = persistLocalDraft();
+    if (persisted && draft && draft.key !== _browserDraftStore.ownKey) _browserDraftStore.finishRecovery(draft);
+    if (_dirtyTopics.size || hasWritableSettings()) saveData();
+    updateRecoveryControls();
     renderAll();
     loadSystemInfo();
     initMobile();
@@ -825,6 +883,16 @@
   // ── 多点同步：按选题分别保存 ──
   let _dirtyTopics = new Set();
   let _settingsDirty = false;
+  const _settingsChanges = new Map();
+  let _settingsBaseline = {};
+  let _settingsComparison = null;
+  let _browserDraftClosed = false;
+  let _browserDraftUnavailable = false;
+  const editableSettingLabels = { stepDefs: '标准工序', projectTemplates: '项目模板', canbox: '拍摄通告连接', theme: '主题' };
+  const _browserDraftStore = PocketDraftStore.create(localStorage, globalThis.sessionStorage, {
+    id: globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2),
+    navigation: globalThis.performance?.getEntriesByType?.('navigation')[0]?.type
+  });
   let savingPromise = null;
   let _savingTopics = new Set();
   let _topicConflicts = new Map();
@@ -835,23 +903,196 @@
   const topicVersion = topic => topic?._version || 0;
 
   function markDirty(topicId) { _dirtyTopics.add(topicId); updateSaveStatus(); }
-  function markSettingsDirty() { _settingsDirty = true; }
+  const settingValue = (snapshot, key) => snapshot[key] ?? null;
+  const settingValueMatches = (a, b) => PocketSyncMerge.same(a ?? null, b ?? null);
+  const ownSettingVersion = state => Number.isSafeInteger(state.settingsVersion) && state.settingsVersion >= 0 ? state.settingsVersion : 0;
+  const ownSettingEpoch = state => typeof state.settingsEpoch === 'string' ? state.settingsEpoch : null;
+  function cleanClientSettings(settings) {
+    const clean = structuredClone(settings || {});
+    delete clean.apiKey;
+    if (clean.canbox && typeof clean.canbox === 'object') delete clean.canbox.password;
+    return clean;
+  }
+  function resetSettingsSync(state) {
+    _settingsChanges.clear();
+    _settingsBaseline = cleanClientSettings(state.settings);
+    appState.settingsVersion = ownSettingVersion(state);
+    appState.settingsEpoch = ownSettingEpoch(state);
+    applyPendingSettings();
+  }
+  function applyPendingSettings() {
+    appState.settings = structuredClone(_settingsBaseline);
+    for (const [key, change] of _settingsChanges) appState.settings[key] = structuredClone(change.value);
+    _settingsDirty = _settingsChanges.size > 0;
+  }
+  function settingConflicted(key, change) {
+    return change.epoch !== appState.settingsEpoch || !settingValueMatches(settingValue(_settingsBaseline, key), change.before);
+  }
+  function hasWritableSettings() {
+    return [..._settingsChanges].some(([key, change]) => !settingConflicted(key, change));
+  }
+  function markSettingsDirty(key, original = null) {
+    const previous = _settingsChanges.get(key);
+    const value = structuredClone(appState.settings[key]);
+    const before = original ? original.before : previous ? previous.before : settingValue(_settingsBaseline, key);
+    const epoch = original ? original.epoch : previous ? previous.epoch : appState.settingsEpoch;
+    if (epoch === appState.settingsEpoch && settingValueMatches(value, settingValue(_settingsBaseline, key))) _settingsChanges.delete(key);
+    else _settingsChanges.set(key, { before, value, epoch });
+    _settingsDirty = _settingsChanges.size > 0;
+  }
+  function recoverSettingsDraft(draft) {
+    if (draft.format === 1 && Array.isArray(draft.changes)) {
+      for (const [key, change] of draft.changes) {
+        if (!Object.hasOwn(editableSettingLabels, key) || !change || change.value === undefined) continue;
+        if (change.epoch === appState.settingsEpoch && settingValueMatches(change.value, settingValue(_settingsBaseline, key))) continue;
+        _settingsChanges.set(key, change);
+      }
+    } else {
+      // An old complete settings snapshot has no reliable per-field baseline.
+      for (const [key, value] of Object.entries(cleanClientSettings(draft))) {
+        if (Object.hasOwn(editableSettingLabels, key) && !settingValueMatches(value, settingValue(_settingsBaseline, key))) {
+          _settingsChanges.set(key, { before: null, value, epoch: 'legacy-draft' });
+        }
+      }
+    }
+    applyPendingSettings();
+  }
+  function acceptSettingsSnapshot(data, committed = new Map()) {
+    if (!data.settings || ownSettingVersion(data) < appState.settingsVersion) return false;
+    _settingsBaseline = cleanClientSettings(data.settings);
+    appState.settingsVersion = ownSettingVersion(data);
+    appState.settingsEpoch = ownSettingEpoch(data);
+    for (const [key, pending] of _settingsChanges) {
+      if (pending.epoch !== appState.settingsEpoch) continue;
+      const saved = committed.get(key);
+      const server = settingValue(_settingsBaseline, key);
+      if (settingValueMatches(pending.value, server)) _settingsChanges.delete(key);
+      else if (saved && settingValueMatches(saved.value, server)) pending.before = structuredClone(server);
+    }
+    applyPendingSettings();
+    return true;
+  }
+  async function savePendingSettings() {
+    const sent = new Map([..._settingsChanges].filter(([key, change]) => !settingConflicted(key, change)));
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          settingsVersion: appState.settingsVersion, settingsEpoch: appState.settingsEpoch,
+          changes: Object.fromEntries([...sent].map(([key, { before, value }]) => [key, { before, value }]))
+        })
+      });
+      if (!response.ok && response.status !== 409) return;
+      const data = await response.json();
+      if (!acceptSettingsSnapshot(data, response.ok ? sent : new Map())) return;
+      if (response.status === 409) showToast('有设置需要核对，请点击“处理设置冲突”', 'warn');
+    } catch {}
+  }
+  function openSettingsConflict() {
+    const rows = [..._settingsChanges].filter(([key, change]) => settingConflicted(key, change));
+    if (!rows.length) return;
+    const dialog = workflowDialog('settings-conflict-dialog');
+    const renderValue = value => escapeHtml(value === null ? '未填写' : JSON.stringify(value, null, 2));
+    _settingsComparison = {
+      version: appState.settingsVersion, epoch: appState.settingsEpoch,
+      settings: structuredClone([..._settingsChanges])
+    };
+    dialog.innerHTML = `<form onsubmit="event.preventDefault();applySettingsConflict()">
+      <h2>核对设置冲突</h2>${rows.map(([key, change]) => `<fieldset class="sync-comparison">
+        <legend>${editableSettingLabels[key]}</legend><div class="sync-options">
+          <label class="sync-choice"><input type="radio" name="settings-${key}" data-setting="${key}" value="local" required><span><strong>本机草稿</strong><span class="sync-value">${renderValue(change.value)}</span></span></label>
+          <label class="sync-choice"><input type="radio" name="settings-${key}" data-setting="${key}" value="server" required><span><strong>服务器设置</strong><span class="sync-value">${renderValue(settingValue(_settingsBaseline, key))}</span></span></label>
+        </div></fieldset>`).join('')}
+      <div class="review-actions"><button type="button" class="editor-button" onclick="this.closest('dialog').close()">稍后处理</button>
+      <button type="submit" class="editor-button primary-action">应用选择</button></div></form>`;
+    if (!dialog.open) dialog.showModal();
+  }
+  function applySettingsConflict() {
+    const dialog = document.getElementById('settings-conflict-dialog');
+    const comparison = _settingsComparison;
+    if (!comparison || comparison.version !== appState.settingsVersion || comparison.epoch !== appState.settingsEpoch ||
+        !PocketSyncMerge.same(comparison.settings, [..._settingsChanges])) {
+      dialog.close();
+      showToast('设置已更新，请重新打开核对', 'warn');
+      return;
+    }
+    const choices = [...dialog.querySelectorAll('[data-setting]:checked')];
+    const expected = [..._settingsChanges].filter(([key, change]) => settingConflicted(key, change)).length;
+    if (choices.length !== expected) return;
+    for (const input of choices) {
+      const key = input.dataset.setting;
+      const change = _settingsChanges.get(key);
+      if (input.value === 'server') _settingsChanges.delete(key);
+      else _settingsChanges.set(key, { ...change, before: settingValue(_settingsBaseline, key), epoch: appState.settingsEpoch });
+    }
+    _settingsComparison = null;
+    applyPendingSettings();
+    dialog.close();
+    saveData();
+    renderAll();
+  }
+  function updateRecoveryControls() {
+    const button = document.getElementById('recover-browser-drafts');
+    if (button) button.hidden = !_browserDraftStore.recoverable().length;
+  }
+  function openBrowserDrafts() {
+    const drafts = _browserDraftStore.recoverable();
+    const dialog = workflowDialog('browser-drafts-dialog');
+    dialog.innerHTML = `<h2>恢复本机草稿</h2><p>选一个草稿与服务器当前数据核对。</p>${drafts.length ? drafts.map((record, index) => {
+      const count = record.payload.topics?.length || 0;
+      const date = record.at ? new Date(record.at).toLocaleString('zh-CN') : '旧版草稿';
+      const names = (record.payload.topics || []).slice(0, 4).map(topic => topic.title || '未命名项目').join('、');
+      return `<div class="sync-comparison"><strong>${escapeHtml(date)}</strong><p>${count} 个项目${record.payload.settings ? ' · 含设置' : ''}</p>
+        ${names ? `<p>${escapeHtml(names)}</p>` : ''}<button type="button" class="editor-button" data-restore-draft="${index}">核对并恢复这份草稿</button></div>`;
+    }).join('') : '<p>目前没有可恢复的草稿。</p>'}
+      <div class="review-actions"><button type="button" class="editor-button" onclick="this.closest('dialog').close()">关闭</button></div>`;
+    dialog.querySelectorAll('[data-restore-draft]').forEach(button => button.addEventListener('click', async () => {
+      const draft = drafts[Number(button.dataset.restoreDraft)];
+      if (!draft) return;
+      try {
+        await flushSave();
+        if (_dirtyTopics.size || _savingTopics.size || _settingsDirty || _topicConflicts.size) {
+          showToast('请先处理当前页面待保存的改动', 'warn');
+          return;
+        }
+        const record = _browserDraftStore.recoverable().find(candidate => candidate.key === draft.key && candidate.raw === draft.raw);
+        if (!record) { showToast('草稿已更新，请重新打开列表', 'warn'); return; }
+        dialog.close();
+        await loadData(record);
+      } catch { showToast('暂时无法恢复草稿，请稍后重试', 'warn'); }
+    }));
+    dialog.showModal();
+  }
 
   function updateSaveStatus() {
     const pending = _dirtyTopics.size || _settingsDirty;
-    const status = _topicConflicts.size ? '有同步冲突待处理' : _savingTopics.size || savingPromise ? '保存中…' : pending ? '等待保存，可点击重试' : '已保存';
+    const settingsConflict = [..._settingsChanges].some(([key, change]) => settingConflicted(key, change));
+    const status = _browserDraftUnavailable && (pending || _savingTopics.size || _topicConflicts.size)
+      ? '本机草稿无法保留，请等候服务器保存'
+      : _topicConflicts.size || settingsConflict ? '有同步冲突待处理'
+      : _savingTopics.size || savingPromise ? '保存中…' : pending ? '等待保存，可点击重试' : '已保存';
     document.querySelectorAll('[data-save-status]').forEach(el => { el.textContent = status; });
+    const settingsButton = document.getElementById('review-settings-conflict');
+    if (settingsButton) settingsButton.hidden = !settingsConflict;
   }
-  function persistLocalDraft() {
+  function currentPendingDraft() {
+    const ids = new Set([..._dirtyTopics, ..._savingTopics, ..._topicConflicts.keys()]);
+    return {
+      topics: appState.topics.filter(t => ids.has(t.id)),
+      bases: [...ids].map(id => _topicBases.get(id)).filter(Boolean),
+      settings: _settingsDirty ? { format: 1, changes: [..._settingsChanges] } : null
+    };
+  }
+  function persistLocalDraft(closed = _browserDraftClosed) {
+    const pending = currentPendingDraft();
+    const persisted = _browserDraftStore.save(pending, closed);
+    _browserDraftUnavailable = !persisted;
     try {
-      const ids = new Set([..._dirtyTopics, ..._savingTopics, ..._topicConflicts.keys()]);
-      localStorage.setItem('pocket_os_pending', JSON.stringify({
-        topics: appState.topics.filter(t => ids.has(t.id)),
-        bases: [...ids].map(id => _topicBases.get(id)).filter(Boolean),
-        settings: _settingsDirty ? appState.settings : null
-      }));
-      localStorage.setItem('pocket_os_backup', JSON.stringify(appState));
+      const pendingIds = new Set(pending.topics.map(topic => topic.id));
+      const topics = appState.topics.map(topic => pendingIds.has(topic.id) ? _topicBases.get(topic.id) : topic).filter(Boolean);
+      localStorage.setItem('pocket_os_backup', JSON.stringify({ ...appState, topics, settings: _settingsBaseline }));
     } catch {}
+    return persisted;
   }
   function saveData(dirtyTopicId) {
     if (dirtyTopicId) markDirty(dirtyTopicId);
@@ -866,20 +1107,14 @@
     try { await savingPromise; }
     finally {
       savingPromise = null; persistLocalDraft(); updateSaveStatus();
-      if (_settingsDirty || _dirtyTopics.size) {
+      if (hasWritableSettings() || _dirtyTopics.size) {
         clearTimeout(saveTimer); saveTimer = setTimeout(flushSave, 1500);
       }
     }
   }
   async function saveBatch() {
     appState.lastModified = nowISO();
-    if (_settingsDirty) {
-      _settingsDirty = false;
-      try {
-        const res = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(appState.settings) });
-        if (!res.ok) throw new Error('保存设置失败');
-      } catch { _settingsDirty = true; }
-    }
+    if (hasWritableSettings()) await savePendingSettings();
     const dirtyIds = [..._dirtyTopics];
     for (const id of dirtyIds) {
       if (_deletingTopics.has(id)) continue;
@@ -933,12 +1168,12 @@
 
   function applySyncedTopic(topicId, topic, server, batch = false) {
     const idx = appState.topics.findIndex(t => t.id === topicId);
+    if (!topic || appState.topics[idx]?._syncEpoch !== topic._syncEpoch) scheduleHistory.delete(topicId);
     if (topic && idx >= 0) appState.topics[idx] = topic;
     else if (topic) appState.topics.push(topic);
     else if (idx >= 0) appState.topics.splice(idx, 1);
     if (server) _topicBases.set(topicId, PocketSyncMerge.baseSnapshot(server));
     else _topicBases.delete(topicId);
-    scheduleHistory.delete(topicId);
     _topicConflicts.delete(topicId);
     _dirtyTopics.delete(topicId);
     if (topic && !PocketSyncMerge.sameTopicContent(topic, server)) {
@@ -1040,9 +1275,11 @@
         } else applySyncedTopic(topicId, server, server, true);
         changed = true;
       }
-      if (restore && latest.settings && !_settingsDirty) { appState.settings = latest.settings; changed = true; }
+      if (latest.settings && (ownSettingVersion(latest) !== appState.settingsVersion || ownSettingEpoch(latest) !== appState.settingsEpoch)) {
+        changed = acceptSettingsSnapshot(latest) || changed;
+      }
       if (changed) {
-        if (_dirtyTopics.size || _settingsDirty) saveData();
+        if (_dirtyTopics.size || hasWritableSettings()) saveData();
         else { persistLocalDraft(); updateSaveStatus(); }
         renderAll();
       }
@@ -1060,11 +1297,7 @@
       for (const event of ['topic-update', 'topic-delete']) {
         _sseSource.addEventListener(event, e => refreshSyncedTopics(source, { id: JSON.parse(e.data).id }));
       }
-      _sseSource.addEventListener('settings-update', () => {
-        fetch('/api/data').then(r => r.json()).then(latest => {
-          if (latest.settings && !_settingsDirty) { appState.settings = latest.settings; updateSaveStatus(); }
-        }).catch(() => {});
-      });
+      _sseSource.addEventListener('settings-update', () => refreshSyncedTopics(source));
       _sseSource.addEventListener('full-sync', () => refreshSyncedTopics(source, { restore: true }));
       _sseSource.onerror = () => {
         if (_sseSource !== source) return;
@@ -1077,46 +1310,97 @@
   }
   let _sseRetryCount = 0;
 
-  function exportData() {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(appState, null, 2)], { type: 'application/json' }));
-    a.download = `pocket-os-backup-${todayStr()}.json`; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    logAction('data.export', null, { topics: appState.topics.length });
+  async function exportData(previous = false) {
+    try {
+      const res = await fetch(previous ? '/api/backups/pre-restore' : '/api/export');
+      if (!res.ok || !res.headers.get('Content-Type')?.includes('application/json')) {
+        const result = await res.json().catch(() => null);
+        throw new Error(result?.error || '无法获取服务器备份');
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(await res.blob());
+      const filename = res.headers.get('Content-Disposition')?.match(/filename="(pocket-os-[a-z0-9-]+\.json)"/i)?.[1];
+      a.download = filename || `pocket-os-${previous ? 'pre-restore' : 'backup'}-${todayStr()}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      logAction('data.export', null, { snapshot: previous ? 'pre-restore' : 'server' });
+      showToast(previous ? '已下载上次恢复前的快照' : '已下载服务器上保存的备份', 'success');
+    } catch (err) {
+      showToast(err.message || '备份下载失败', 'error');
+    }
   }
 
-  function importData(event) {
-    const file = event.target.files[0]; if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async e => {
-      try {
-        const d = JSON.parse(e.target.result);
-        if (!Array.isArray(d.topics)) throw new Error('备份中缺少 topics 数组');
-        if (!confirm(`将用备份中的 ${d.topics.length} 个选题完整替换服务器现有数据，继续？`)) return;
-        if (!d.settings) d.settings = {};
-        if (!d.settings.stepDefs) d.settings.stepDefs = JSON.parse(JSON.stringify(DEFAULT_STEP_DEFS));
-        await flushSave();
-        if (_dirtyTopics.size || _savingTopics.size || _settingsDirty || _topicConflicts.size) {
-          throw new Error('请先保存本机修改并处理同步冲突，再恢复备份');
-        }
-        clearTimeout(saveTimer);
-        const res = await fetch('/api/data', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) });
-        const result = await res.json();
-        if (!res.ok) throw new Error(result.error || '服务器拒绝导入');
-        _topicCommits++;
-        const latest = await fetch('/api/data').then(r => r.json());
-        appState = latest;
-        _dirtyTopics.clear(); _settingsDirty = false; _topicConflicts.clear(); scheduleHistory.clear();
-        _topicBases.clear();
-        for (const topic of appState.topics) _topicBases.set(topic.id, PocketSyncMerge.baseSnapshot(prepareSyncedTopic(topic)));
-        persistLocalDraft();
-        try { localStorage.setItem('pocket_os_backup', JSON.stringify(appState)); } catch {}
-        logAction('data.import', null, { topics: appState.topics.length, file: file.name });
-        renderAll();
-        alert('导入成功，服务器数据已完整替换。');
-      } catch (err) { alert('导入失败：' + err.message); }
-    };
-    reader.readAsText(file); event.target.value = '';
+  let backupRestoreInProgress = false;
+
+  function hasPendingRestoreWork() {
+    return _dirtyTopics.size || _savingTopics.size || _settingsDirty || _topicConflicts.size || _deletingTopics.size;
+  }
+
+  async function importData(event) {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (!file || backupRestoreInProgress) return;
+    backupRestoreInProgress = true;
+    let dialog, stage = 'preparation', message;
+    try {
+      let backup;
+      try { backup = JSON.parse(await file.text()); }
+      catch { throw new Error('请选用有效的 JSON 备份文件'); }
+      if (!Array.isArray(backup?.topics)) throw new Error('备份中缺少选题列表');
+      if (!confirm(`用备份中的 ${backup.topics.length} 个选题和设置替换服务器数据？可以下载本次恢复前的快照。`)) return;
+
+      document.activeElement?.blur();
+      dialog = workflowDialog('backup-restore-progress');
+      dialog.innerHTML = '<h2>正在恢复备份</h2><p class="workflow-help" role="status">正在保存本机修改并替换服务器数据。恢复期间暂停页面编辑。</p>';
+      dialog.oncancel = event => event.preventDefault();
+      dialog.showModal();
+      await flushSave();
+      if (hasPendingRestoreWork()) throw new Error('请先保存本机修改并处理同步冲突，再恢复备份');
+      clearTimeout(saveTimer);
+
+      stage = 'submitted';
+      const res = await fetch('/api/data', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(backup)
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        if (res.status < 500) stage = 'preparation';
+        throw new Error(result.error || '服务器拒绝恢复');
+      }
+      if (!result.success) throw new Error('服务器未确认提交');
+      stage = 'committed';
+      _topicCommits++;
+      logAction('data.import', null, { topics: result.topicCount, file: file.name });
+
+      const readback = await fetch('/api/data');
+      if (!readback.ok) throw new Error('无法读取恢复后的服务器数据');
+      const latest = await readback.json();
+      if (!Array.isArray(latest.topics) || !latest.settings || latest.settingsEpoch !== result.settingsEpoch) {
+        throw new Error('无法确认恢复后的服务器版本');
+      }
+      const topics = latest.topics.map(topic => prepareSyncedTopic(topic, latest.lastModified));
+      const bases = topics.map(topic => [topic.id, PocketSyncMerge.baseSnapshot(topic)]);
+      if (hasPendingRestoreWork()) throw new Error('本机有新的修改，草稿已保留');
+
+      appState = { ...latest, topics };
+      resetSettingsSync(appState);
+      PocketWorkflow.setClock(appState.serverTime);
+      scheduleHistory.clear();
+      _topicBases.clear();
+      for (const [id, base] of bases) _topicBases.set(id, base);
+      persistLocalDraft();
+      renderAll();
+      updateSaveStatus();
+      message = '备份已恢复，页面已载入服务器数据。';
+    } catch (err) {
+      if (stage === 'committed') message = '服务器已恢复备份。' + err.message + '，请刷新页面重新读取。';
+      else if (stage === 'submitted') message = '恢复结果尚未确认。请刷新页面核对。' + err.message;
+      else message = '恢复未开始。' + err.message;
+    } finally {
+      if (dialog?.open) dialog.close();
+      backupRestoreInProgress = false;
+    }
+    if (message) alert(message);
   }
 
   // ── CRUD ──
@@ -1384,10 +1668,12 @@
         const width = (b.endIdx - b.startIdx + 1) * CELL_W - 4;
         const top = b.lane * LANE_H + 2;
         const canResize = b.step.key !== 'publish' && !(b.step.key === 'shoot' && getStepRanges(b.step).length > 1);
+        const resizeArgs = `'${topic.id}','${b.step.key}'`;
+        const resizeWindow = `'${dates[0]}','${dates.at(-1)}'`;
         html += `<div class="gantt-merged rounded px-1.5 flex items-center text-xs font-medium truncate ${b.conflict?'conflict-pulse':''}" style="left:${left}px;width:${width}px;top:${top}px;height:${LANE_H - 4}px;background:${b.step.color}${b.settled?'88':''};${b.settled?'text-decoration:line-through':''};${b.conflict?'border:2px dashed #E8A87C':''};${b.upcoming?'border:2px solid #F2D98B':''};cursor:grab" draggable="true" ondragstart="ganttDragStart(event,'${topic.id}','${b.step.key}',${b.rangeIndex},'${dates[b.startIdx]}')" ondragend="ganttDragEnd(event)" onclick="onGanttBlockClick(event,'${topic.id}','${b.step.key}')" title="${escapeHtml(b.step.name)} (${b.range.start} ~ ${b.range.end})${b.conflict?' - 延期':''}${b.upcoming?' - 即将到期':''} · ${escapeHtml(b.statusLabel)}">
-          ${canResize ? `<div class="resize-handle left" onmousedown="ganttResizeStart(event,'${topic.id}','${b.step.key}','left')"></div>` : ''}
+          ${canResize ? `<div class="resize-handle left" onmousedown="ganttResizeStart(event,${resizeArgs},'left',${resizeWindow})"></div>` : ''}
           <span class="flex-1 truncate pointer-events-none">${escapeHtml(b.step.name)}${b.original?' · 原计划':''}</span>
-          ${canResize ? `<div class="resize-handle right" onmousedown="ganttResizeStart(event,'${topic.id}','${b.step.key}','right')"></div>` : ''}
+          ${canResize ? `<div class="resize-handle right" onmousedown="ganttResizeStart(event,${resizeArgs},'right',${resizeWindow})"></div>` : ''}
         </div>`;
       });
 
@@ -1488,30 +1774,68 @@
   // ── 甘特图拖拽 ──
   let dragData = null;
   let wasDragging = false;
-  let dragStartPos = null;
-  function ganttDragStart(e, topicId, stepKey, rangeIndex = 0, visibleStart) {
-    const step = appState.topics.find(t => t.id === topicId)?.productionSteps.find(s => s.key === stepKey);
+  let resizeData = null;
+  let ganttRefreshPending = false;
+  function ganttGestureBaseline(topicId, stepKey, rangeIndex) {
+    const topic = appState.topics.find(t => t.id === topicId);
+    const step = topic?.productionSteps.find(item => item.key === stepKey);
     const range = getStepRanges(step)[rangeIndex];
+    if (!range || _topicConflicts.has(topicId)) return null;
+    return { topicId, stepKey, rangeIndex, range, step: structuredClone(step),
+      version: topicVersion(topic), epoch: topic._syncEpoch, publishDate: topic.publishDate };
+  }
+  function liveGanttGesture(gesture) {
+    const topic = appState.topics.find(item => item.id === gesture.topicId);
+    const step = topic?.productionSteps.find(item => item.key === gesture.stepKey);
+    const range = getStepRanges(step)[gesture.rangeIndex];
+    // A newer project version is safe only when the exact target node and its segment are unchanged.
+    if (!topic || !step || _topicConflicts.has(topic.id) || topic._syncEpoch !== gesture.epoch
+      || topicVersion(topic) < gesture.version || !PocketSyncMerge.same(step, gesture.step)
+      || !PocketSyncMerge.same(range, gesture.range)
+      || (step.key === 'publish' && topic.publishDate !== gesture.publishDate)) return null;
+    return { topic, step };
+  }
+  function rejectGanttGesture() {
+    showToast('操作期间节点已变化，请核对最新排期后再拖动。', 'warn');
+    renderAll();
+  }
+  function suppressGanttClick() {
+    wasDragging = true;
+    setTimeout(() => wasDragging = false, 200);
+  }
+  function refreshAfterGanttGesture() {
+    if (ganttRefreshPending) renderAll();
+  }
+  function ganttDragStart(e, topicId, stepKey, rangeIndex = 0, visibleStart) {
+    const baseline = !resizeData && ganttGestureBaseline(topicId, stepKey, rangeIndex);
+    if (!baseline) { e.preventDefault(); return; }
     const rect = e.currentTarget.getBoundingClientRect();
-    const offsetDays = Math.max(0, Math.floor((e.clientX - rect.left) / CELL_W)) + (range && visibleStart ? daysBetween(range.start, visibleStart) : 0);
-    dragData = { topicId, stepKey, rangeIndex, offsetDays }; wasDragging = false;
-    dragStartPos = { x: e.clientX, y: e.clientY };
+    const offsetDays = Math.max(0, Math.floor((e.clientX - rect.left) / CELL_W))
+      + (visibleStart ? daysBetween(baseline.range.start, visibleStart) : 0);
+    dragData = { ...baseline, offsetDays }; wasDragging = false;
     if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', stepKey); }
     e.currentTarget.classList.add('dragging');
   }
-  function ganttDragEnd(e) { e.target.classList.remove('dragging'); if (dragData) wasDragging = true; dragData = null; setTimeout(() => wasDragging = false, 200); }
+  function ganttDragEnd(e) {
+    e.currentTarget.classList.remove('dragging');
+    if (dragData) suppressGanttClick();
+    dragData = null;
+    refreshAfterGanttGesture();
+  }
   function ganttDragOver(e) { e.preventDefault(); e.currentTarget.classList.add('drag-over'); }
   function ganttDrop(e, topicId, targetDate) {
     e.preventDefault(); e.currentTarget.classList.remove('drag-over');
-    const data = dragData; dragData = null; wasDragging = true;
-    setTimeout(() => { wasDragging = false; }, 200);
-    if (!data || data.topicId !== topicId) return;
-    const topic = appState.topics.find(t => t.id === topicId);
-    const step = topic?.productionSteps.find(s => s.key === data.stepKey);
-    if (!step) return;
-    targetDate = addDays(targetDate, -(data.offsetDays || 0));
-    changeSchedule(topic, () => PocketSchedule.move(step, targetDate, data.rangeIndex ?? null),
+    const data = dragData;
+    dragData = null;
+    suppressGanttClick();
+    if (!data || data.topicId !== topicId) { refreshAfterGanttGesture(); return; }
+    const live = liveGanttGesture(data);
+    if (!live) { rejectGanttGesture(); return; }
+    const { topic, step } = live;
+    targetDate = PocketSchedule.addDays(targetDate, -data.offsetDays);
+    changeSchedule(topic, () => PocketSchedule.move(step, targetDate, data.rangeIndex),
       { step: step.name, action: 'move', date: targetDate, segment: data.rangeIndex });
+    refreshAfterGanttGesture();
   }
   function ganttDropOnRow(e, topicId, firstDate) {
     if (!dragData) return;
@@ -1520,40 +1844,73 @@
     if (column < 0 || column >= Math.round(rect.width / CELL_W)) return;
     ganttDrop(e, topicId, addDays(firstDate, column));
   }
-  let resizeData = null;
-  function ganttResizeStart(e, topicId, stepKey, side) {
+  function ganttResizeStart(e, topicId, stepKey, side, firstDate, lastDate) {
     e.preventDefault(); e.stopPropagation();
-    const topic = appState.topics.find(t => t.id === topicId);
-    const step = topic?.productionSteps.find(s => s.key === stepKey);
-    if (!step || step.key === 'publish' || getStepRanges(step).length !== 1) return;
-    resizeData = { topicId, stepKey, side, startX: e.clientX, original: { ...step }, snapshot: scheduleSnapshot(topic) };
+    if (resizeData || dragData || (e.button ?? 0) !== 0 || !['left', 'right'].includes(side)) return;
+    const baseline = ganttGestureBaseline(topicId, stepKey, 0);
+    if (!baseline || stepKey === 'publish' || getStepRanges(baseline.step).length !== 1) return;
+    const block = e.currentTarget?.closest('.gantt-merged');
+    resizeData = {
+      ...baseline, side, startX: e.clientX, pending: baseline.range, invalid: false,
+      firstDate, lastDate, block,
+      originalStyle: block && { left: block.style.left, width: block.style.width, visibility: block.style.visibility }
+    };
     document.addEventListener('mousemove', ganttResizeMove);
     document.addEventListener('mouseup', ganttResizeEnd);
+    document.addEventListener('keydown', ganttResizeEscape, true);
+    window.addEventListener('blur', ganttResizeCancel);
+  }
+  function paintGanttResize(data, range) {
+    if (!data.block || !data.firstDate || !data.lastDate) return;
+    const start = range.start < data.firstDate ? data.firstDate : range.start;
+    const end = range.end > data.lastDate ? data.lastDate : range.end;
+    data.block.style.visibility = start > end ? 'hidden' : data.originalStyle.visibility;
+    if (start > end) return;
+    const uniqueDay = date => Date.parse(date) / 86400000;
+    data.block.style.left = ((uniqueDay(start) - uniqueDay(data.firstDate)) * CELL_W + 2) + 'px';
+    data.block.style.width = ((uniqueDay(end) - uniqueDay(start) + 1) * CELL_W - 4) + 'px';
   }
   function ganttResizeMove(e) {
     if (!resizeData) return;
-    const delta = Math.round((e.clientX - resizeData.startX) / CELL_W);
-    const topic = appState.topics.find(t => t.id === resizeData.topicId);
-    const step = topic?.productionSteps.find(s => s.key === resizeData.stepKey);
-    if (!step) return;
-    const start = addDays(resizeData.original.startDate, resizeData.side === 'left' ? delta : 0);
-    const end = addDays(resizeData.original.endDate, resizeData.side === 'right' ? delta : 0);
-    if (start > end) return;
-    PocketSchedule.setRanges(step, [{ start, end }]);
-    refreshScheduleViews();
+    const data = resizeData;
+    const delta = Math.round((e.clientX - data.startX) / CELL_W);
+    const start = PocketSchedule.addDays(data.range.start, data.side === 'left' ? delta : 0);
+    const end = PocketSchedule.addDays(data.range.end, data.side === 'right' ? delta : 0);
+    data.invalid = !PocketSchedule.validDate(start) || !PocketSchedule.validDate(end) || start > end;
+    data.pending = data.invalid ? null : { ...data.range, start, end };
+    paintGanttResize(data, data.pending || data.range);
+  }
+  function finishGanttResize() {
+    const data = resizeData;
+    resizeData = null;
+    if (data?.block) Object.assign(data.block.style, data.originalStyle);
+    document.removeEventListener('mousemove', ganttResizeMove); document.removeEventListener('mouseup', ganttResizeEnd);
+    document.removeEventListener('keydown', ganttResizeEscape, true);
+    window.removeEventListener?.('blur', ganttResizeCancel);
+    return data;
+  }
+  function ganttResizeCancel() {
+    if (!finishGanttResize()) return;
+    suppressGanttClick();
+    refreshAfterGanttGesture();
+  }
+  function ganttResizeEscape(e) {
+    if (!resizeData || e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    ganttResizeCancel();
   }
   function ganttResizeEnd() {
-    if (resizeData) {
-      const topic = appState.topics.find(t => t.id === resizeData.topicId);
-      if (topic && JSON.stringify(scheduleSnapshot(topic)) !== JSON.stringify(resizeData.snapshot)) {
-        rememberSchedule(topic, resizeData.snapshot);
-        topic.scheduleConfirmed = false;
-        markUpdated(topic); saveData(); logAction('step.update', topic.id, { action: 'resize', key: resizeData.stepKey });
-        wasDragging = true; setTimeout(() => { wasDragging = false; }, 200);
-      }
-    }
-    resizeData = null; renderAll();
-    document.removeEventListener('mousemove', ganttResizeMove); document.removeEventListener('mouseup', ganttResizeEnd);
+    const data = finishGanttResize();
+    if (!data) return;
+    suppressGanttClick();
+    if (data.invalid) showToast('请选择有效的开始与结束日期', 'warn');
+    if (!data.pending || PocketSyncMerge.same(data.pending, data.range)) { refreshAfterGanttGesture(); return; }
+    const live = liveGanttGesture(data);
+    if (!live) { rejectGanttGesture(); return; }
+    changeSchedule(live.topic, () => PocketSchedule.setRanges(live.step, [data.pending]),
+      { action: 'resize', key: data.stepKey });
+    refreshAfterGanttGesture();
   }
 
   // ── 概述卡 ──
@@ -1632,6 +1989,9 @@
 
   // ── 渲染总调度 ──
   function renderAll() {
+    // Keep the source element mounted so sync doesn't interrupt an active gesture.
+    if (dragData || resizeData) { ganttRefreshPending = true; return; }
+    ganttRefreshPending = false;
     renderWorkflowOverview();
     renderTopicList();
     if (appState.topics.length === 0 && currentView !== 'edit') {
@@ -1980,7 +2340,18 @@
 
   // ── 设置弹窗 ──
   let settingsDraft = [];
-  function openSettings() { settingsDraft = JSON.parse(JSON.stringify(getStepDefs())); renderSettingsList(); document.getElementById('settings-modal').classList.remove('hidden'); }
+  let settingsDraftBase = null;
+  function openSettings() {
+    settingsDraft = structuredClone(getStepDefs());
+    settingsDraftBase = { before: settingValue(appState.settings, 'stepDefs'), epoch: appState.settingsEpoch };
+    renderSettingsList();
+    document.getElementById('settings-modal').classList.remove('hidden');
+    const display = document.getElementById('api-key-display');
+    display.textContent = '正在读取…';
+    fetch('/api/settings/apikey').then(res => res.ok ? res.json() : null).then(data => {
+      if (display.textContent === '正在读取…') display.textContent = !data ? '暂时无法读取' : data.configured ? '已配置' : '尚未配置';
+    }).catch(() => { if (display.textContent === '正在读取…') display.textContent = '暂时无法读取'; });
+  }
   function closeSettings() { document.getElementById('settings-modal').classList.add('hidden'); }
   let settingsDragIdx = null;
   function renderSettingsList() {
@@ -2022,25 +2393,37 @@
   function settingsRemoveStep(i) { if (settingsDraft.length <= 1) { alert('至少保留一个工序'); return; } settingsDraft.splice(i, 1); renderSettingsList(); }
   function settingsRestoreDefaults() { if (!confirm('恢复默认工序将覆盖当前设置，继续？')) return; settingsDraft = JSON.parse(JSON.stringify(DEFAULT_STEP_DEFS)); renderSettingsList(); }
   async function generateApiKey() {
+    const button = document.getElementById('generate-public-api-key');
+    if (button.disabled) return;
+    button.disabled = true;
     try {
       const res = await fetch('/api/settings/apikey', { method: 'POST' });
       const data = await res.json();
-      if (data.apiKey) {
-        document.getElementById('api-key-display').textContent = data.apiKey;
-        showToast('API Key 已生成', 'success');
-      }
-    } catch (e) { showToast('生成失败', 'error'); }
+      if (!res.ok || typeof data.apiKey !== 'string') throw new Error('未生成 API Key');
+      document.getElementById('api-key-display').textContent = data.apiKey;
+      showToast('API Key 已生成，请保存新凭证', 'success');
+    } catch { showToast('生成失败', 'error'); }
+    finally { button.disabled = false; }
   }
-  function saveSettings() { appState.settings.stepDefs = settingsDraft; markSettingsDirty(); saveData(); closeSettings(); logAction('settings.save', null, { steps: settingsDraft.map(s => s.name) }); renderAll(); }
+  function saveSettings() {
+    appState.settings.stepDefs = settingsDraft;
+    markSettingsDirty('stepDefs', _settingsChanges.has('stepDefs') ? null : settingsDraftBase);
+    saveData();
+    closeSettings();
+    logAction('settings.save', null, { steps: settingsDraft.map(s => s.name) });
+    renderAll();
+  }
 
 
   // ── Canbox 导入 ──
   let canboxProjects = [];
   let canboxSelected = new Set();
   let canboxPasswordSession = '';
+  let canboxConfigBase = null;
 
   function openCanboxImport() {
     const cfg = appState.settings?.canbox || {};
+    canboxConfigBase = { before: settingValue(appState.settings, 'canbox'), epoch: appState.settingsEpoch };
     document.getElementById('canbox-url').value = cfg.url || '';
     document.getElementById('canbox-password').value = canboxPasswordSession;
     document.getElementById('canbox-self-signed').checked = cfg.allowSelfSigned || false;
@@ -2059,18 +2442,22 @@
     const password = document.getElementById('canbox-password').value.trim();
     if (!url) { alert('请输入 API 地址'); return; }
 
-    if (!appState.settings.canbox) appState.settings.canbox = {};
-    appState.settings.canbox.url = url;
+    appState.settings.canbox = { ...appState.settings.canbox, url,
+      allowSelfSigned: document.getElementById('canbox-self-signed').checked };
     delete appState.settings.canbox.password;
     canboxPasswordSession = password;
-    appState.settings.canbox.allowSelfSigned = document.getElementById('canbox-self-signed').checked;
+    markSettingsDirty('canbox', _settingsChanges.has('canbox') ? null : canboxConfigBase);
+    persistLocalDraft();
     const status = document.getElementById('canbox-status');
     status.textContent = '正在连接...'; status.className = 'text-xs text-coffee-light';
 
     try {
-      const settingsRes = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(appState.settings) });
-      if (!settingsRes.ok) throw new Error('保存连接配置失败');
-      _settingsDirty = false;
+      for (let attempt = 0; attempt < 2 && _settingsChanges.has('canbox'); attempt++) {
+        if (settingConflicted('canbox', _settingsChanges.get('canbox'))) throw new Error('连接配置有冲突，请先核对设置');
+        await flushSave();
+      }
+      if (_settingsChanges.has('canbox')) throw new Error('保存连接配置失败');
+      canboxConfigBase = { before: settingValue(_settingsBaseline, 'canbox'), epoch: appState.settingsEpoch };
       const apiUrl = `${url}/api/schedules`;
       const res = await fetch('/api/canbox/proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: apiUrl, password }) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -2246,11 +2633,11 @@
     const shootEnd = shootSegments[shootSegments.length - 1].end;
     const shoot = t.productionSteps.find(s => s.key === 'shoot');
     if (applyDates && (!shoot || !getStepRanges(shoot).length)) {
-      t.scheduleConfirmed = false;
-      rememberSchedule(t);
-      const target = shoot || stepsFromCanbox([]).find(s => s.key === 'shoot');
-      if (!shoot) t.productionSteps.push(target);
-      PocketSchedule.setRanges(target, shootSegments);
+      if (!changeSchedule(t, () => {
+        const target = shoot || stepsFromCanbox([]).find(s => s.key === 'shoot');
+        if (!shoot) t.productionSteps.push(target);
+        PocketSchedule.setRanges(target, shootSegments);
+      }, { source: 'canbox', action: 'bindDates' }, false)) return;
     }
 
     t.canboxImport = { source: 'canbox', shootStart, shootEnd, dates: p.dates, shootSegments, location: p.location, type: p.type, laodao: p.laodao, director: p.director, photographer: p.photographer, production: p.production, rd: p.rd, operational: p.operational, audio: p.audio, business: p.business, isAdvertiser: p.isAdvertiser, advertiserNo: p.advertiserNo, orientations: p.orientations };
@@ -3076,10 +3463,26 @@
     persistLocalDraft();
     if (_dirtyTopics.size || _savingTopics.size || _settingsDirty || _topicConflicts.size) { e.preventDefault(); e.returnValue = ''; }
   });
+  window.addEventListener('pagehide', e => {
+    _browserDraftClosed = !e.persisted;
+    persistLocalDraft();
+  });
+  window.addEventListener('pageshow', () => {
+    _browserDraftClosed = false;
+    updateRecoveryControls();
+  });
+  window.addEventListener('storage', e => {
+    if (e.key?.startsWith('pocket_os_draft_v2:') || e.key === 'pocket_os_pending') updateRecoveryControls();
+  });
+  setInterval(() => {
+    if (_browserDraftStore.current()) _browserDraftStore.save(currentPendingDraft(), _browserDraftClosed);
+    updateRecoveryControls();
+  }, 60_000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { document.activeElement?.blur(); persistLocalDraft(); flushSave(); } });
   async function refreshWorkflowClock() {
     if (document.hidden) return;
     await loadSystemInfo();
+    if (dragData || resizeData) { ganttRefreshPending = true; return; }
     if (currentView !== 'edit') { renderAll(); return; }
     const topic=appState.topics.find(t=>t.id===selectedTopicId);if(!topic)return;
     refreshWorkflowStatus(topic);

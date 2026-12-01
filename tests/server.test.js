@@ -122,6 +122,46 @@ test('旧版本保存返回冲突且不会覆盖服务器数据', async () => {
   assert.equal(latest.body.topics.find(topic => topic.id === 'conflict_test').title, 'server copy');
 });
 
+test('导出使用服务器数据，恢复前快照可下载，格式错误时保留现有数据', async () => {
+  const before = (await json('/api/data')).body;
+  const settings = { theme: 'beige-light', apiKey: 'fixture-only', canbox: { url: 'https://example.com', password: 'fixture-only' } };
+  const restore = (topics, backupSettings = settings) => json('/api/data', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topics, settings: backupSettings })
+  });
+  const invalid = await restore([{ id: 'invalid', productionSteps: [{ key: 'publish', startDate: '2026-02-30' }] }]);
+  assert.equal(invalid.res.status, 400);
+  const unchanged = (await json('/api/data')).body;
+  assert.equal(unchanged.settingsEpoch, before.settingsEpoch);
+  assert.deepEqual(unchanged.topics, before.topics);
+
+  const restored = await restore([{ id: 'backup_sample', title: 'Server version', productionSteps: [] }]);
+  assert.equal(restored.res.status, 200);
+  const now = (await json('/api/data')).body;
+  assert.equal(now.settingsVersion, before.settingsVersion + 1);
+  assert.equal(now.settingsEpoch, restored.body.settingsEpoch);
+  const exported = await json('/api/export');
+  assert.match(exported.res.headers.get('content-disposition'), /attachment.*pocket-os-backup/);
+  assert.deepEqual(exported.body.topics.map(topic => topic.title), ['Server version']);
+  assert.deepEqual(exported.body.settings, { theme: 'beige-light', canbox: { url: 'https://example.com' } });
+
+  const past = await json('/api/backups/pre-restore');
+  assert.match(past.res.headers.get('content-disposition'), /attachment.*pocket-os-pre-restore/);
+  assert.deepEqual(past.body.topics, before.topics);
+});
+
+test('有损坏的选题文件时，备份会报错而不是返回不全的快照', async () => {
+  const broken = path.join(dataDir, 'topics', 'broken_fixture.json');
+  await fsp.writeFile(broken, '{');
+  try {
+    const result = await json('/api/export');
+    assert.equal(result.res.status, 500);
+    assert.match(result.body.error, /选题文件读取失败.*broken_fixture/);
+    assert.equal(result.res.headers.get('content-disposition'), null);
+  } finally {
+    await fsp.unlink(broken);
+  }
+});
+
 test('单选题保存要求 URL 与正文 ID 一致', async () => {
   const result = await json('/api/topic/url_id', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

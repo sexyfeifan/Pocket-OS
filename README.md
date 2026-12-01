@@ -20,13 +20,13 @@
 
 ### Docker Compose（推荐）
 
-要测试当前仓库里的 v1.9.23 源码，可先在项目目录构建本地镜像：
+要测试当前仓库里的 v1.9.24 源码，可先在项目目录构建本地镜像：
 
 ```bash
-docker build -t pocket-os:1.9.23 .
+docker build -t pocket-os:1.9.24 .
 docker run -d -p 8080:8080 --name pocket-os-test \
   -v pocket-os-data:/app/data \
-  pocket-os:1.9.23
+  pocket-os:1.9.24
 ```
 
 下面的 `latest` 示例适用于镜像发布后部署：
@@ -41,6 +41,7 @@ services:
       POCKET_OS_PASSWORD: ${POCKET_OS_PASSWORD:-}
       POCKET_OS_VIEW_PASSWORD: ${POCKET_OS_VIEW_PASSWORD:-}
       POCKET_OS_PUBLIC_VIEW: "${POCKET_OS_PUBLIC_VIEW:-false}"
+      POCKET_OS_API_RATE_LIMIT: "${POCKET_OS_API_RATE_LIMIT:-240}"
     ports:
       - "8080:8080"
     volumes:
@@ -215,6 +216,7 @@ docker compose up -d pocket-os
 | `POCKET_OS_PASSWORD` | 空 | 管理密码；公网部署必须设置并使用 HTTPS |
 | `POCKET_OS_VIEW_PASSWORD` | 空 | 独立查看密码；要求同时设置不同的管理密码 |
 | `POCKET_OS_PUBLIC_VIEW` | `false` | 设置管理密码且查看密码留空时，显式允许匿名访问只读看板 |
+| `POCKET_OS_API_RATE_LIMIT` | `240` | 常规 API 每个连接来源每分钟的请求数上限。反向代理后可能共享配额；飞书 Agent 接口仍使用独立限流 |
 
 ## 导出到 Apple 日历
 
@@ -231,7 +233,7 @@ docker compose up -d pocket-os
 | 升级镜像 | ✅ |
 | 换设备访问 | ✅（同局域网） |
 
-也可在界面中使用「导出备份」功能下载 JSON 文件。「导入恢复」会完整替换服务器上的现有选题，操作前会二次确认。
+工作台的「导出备份」下载服务器上已保存的选题和设置。服务器检查备份能否用于恢复；若有损坏文件，会显示错误和对应文件名。「导入恢复」先验证整个备份，再替换现有选题和设置。恢复后可从同一处下载上次恢复前快照。
 
 飞书候选收件箱和 Agent 凭证摘要存放在 Volume 的 `integrations/`，不包含在界面的选题 JSON 备份中。迁移完整部署时请停服备份整个 Volume；管理密码仍从部署环境配置。选题 JSON 恢复不会恢复收件箱或撤销已处理记录，详见 [飞书接入与备份边界](docs/FEISHU_IMPORT.md)。
 
@@ -239,12 +241,12 @@ docker compose up -d pocket-os
 
 有共同保存版本时，不同字段、不同制作节点、不同日期的备注可合并。双方改了同一项时，在项目详情对照两份内容并逐项选择。发布日期和发布节点一起处理。节点结构或顺序也变动时，可能需要核对整组排期。
 
-刷新后可继续处理本机待保存草稿。遇到项目被删除、备份恢复或缺少共同版本时，选择服务器版本或将本机草稿另存为新项目。
+刷新后可继续处理当前标签页的待保存草稿。侧栏里的「恢复本机草稿」可检查已关闭页面留下的改动。遇到项目被删除、备份恢复或缺少共同版本时，可选择服务器版本，或将本机草稿另存为新项目。设置升级后请刷新已打开的旧页面，避免用旧版页面提交设置。
 
 ## 版本规则
 
-- 当前版本：`1.9.23`
-- 后续修复版本每次增加 `0.0.1`，例如 `1.9.22 → 1.9.23 → 1.9.24`
+- 当前版本：`1.9.24`
+- 后续修复版本每次增加 `0.0.1`，例如 `1.9.24 → 1.9.25 → 1.9.26`
 
 ## 检查与发布
 

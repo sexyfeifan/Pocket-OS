@@ -23,6 +23,9 @@ const APP_STATE_FILE = path.join(DATA_DIR, 'app_state.json');
 const PUBLIC_API_KEY_FILE = path.join(DATA_DIR, 'public-api-key.json');
 const LEGACY_DATA_FILE = path.join(DATA_DIR, 'schedule_data.json');
 const LOG_DIR = path.join(DATA_DIR, 'logs');
+const MAX_BACKUP_BYTES = 64 * 1024 * 1024;
+const BACKUP_SIZE_ERROR = 'JSON 备份最多 64 MiB。更大的数据请停服备份或恢复整个 Docker 持久化目录。';
+const backupJson = express.json({ limit: MAX_BACKUP_BYTES });
 const STARTUP_TIME = new Date().toISOString();
 const BUILD_VERSION = process.env.APP_VERSION || (() => { try { return JSON.parse(fsSync.readFileSync(path.join(__dirname, 'package.json'), 'utf-8')).version; } catch { return 'dev'; } })();
 const ACCESS_PASSWORD = process.env.POCKET_OS_PASSWORD || '';
@@ -30,10 +33,10 @@ const VIEW_PASSWORD = process.env.POCKET_OS_VIEW_PASSWORD || '';
 if (VIEW_PASSWORD && (!ACCESS_PASSWORD || VIEW_PASSWORD === ACCESS_PASSWORD)) {
   throw new Error('查看密码要求同时设置不同的管理密码 POCKET_OS_PASSWORD');
 }
-const PUBLIC_VIEW_ENABLED = !!ACCESS_PASSWORD && !VIEW_PASSWORD && process.env.POCKET_OS_PUBLIC_VIEW === 'true';
+const PUBLIC_VIEW_ENABLED = !VIEW_PASSWORD && (process.env.POCKET_OS_PUBLIC_VIEW || 'true') === 'true';
 const platformIcons = ['weibo', 'douyin', 'bilibili', 'wechat', 'xiaohongshu', 'orientation'];
 const viewPaths = new Set([
-  '/view', '/canbox', '/view.webmanifest', '/api/view/data', '/api/view/events', '/api/view/calendar.ics',
+  '/', '/view', '/canbox', '/view.webmanifest', '/api/view/data', '/api/view/events', '/api/view/calendar.ics',
   '/schedule.js', '/workflow.js', '/timeline.js', '/viewer.js', '/viewer.css', '/calendar-download.js',
   '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/favicon.ico',
   ...platformIcons.map(icon => '/icons/' + icon + '-64.png')
@@ -102,13 +105,16 @@ setInterval(() => {
 
 // An Agent credential is valid only for this restricted router, never for the editor.
 app.use('/api/agent/v1', express.json({ limit: '64kb' }), (req, res, next) => importService.agent(req, res, next));
-app.use(express.json({ limit: '10mb' }));
-// 可选的整站 Basic Auth。导入管理必须同时启用管理密码。
+// Public requests can only read the board. The workbench stays locked until configured.
 app.use((req, res, next) => {
   if (/^Bearer\s/i.test(req.headers.authorization || '')) return res.status(403).json({ error: 'Agent 凭证不能访问管理接口' });
-  if (!ACCESS_PASSWORD) { req.accessRole = 'editor'; return next(); }
-
   const isViewPath = ['GET','HEAD'].includes(req.method) && viewPaths.has(req.path);
+  if (PUBLIC_VIEW_ENABLED && isViewPath) { req.accessRole = 'viewer'; return next(); }
+  if (!ACCESS_PASSWORD) {
+    const error = '编辑入口尚未启用，请在部署环境中设置 POCKET_OS_PASSWORD。';
+    if (req.path.startsWith('/api/')) return res.status(503).json({ error });
+    return res.status(503).send(error);
+  }
 
   const header = req.headers.authorization || '';
   const encoded = header.startsWith('Basic ') ? header.slice(6) : '';
@@ -124,13 +130,17 @@ app.use((req, res, next) => {
     if (isViewPath) return next();
     return res.status(403).json({ error: '查看权限不能访问管理功能或修改项目' });
   }
-  if (PUBLIC_VIEW_ENABLED && isViewPath) { req.accessRole = 'viewer'; return next(); }
   res.setHeader('WWW-Authenticate', 'Basic realm="Pocket OS"');
   return res.status(401).send('需要 Pocket OS 访问密码');
 });
-app.get('/index.html', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
-
-app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+app.post('/api/data', parseBackupBody);
+app.use(express.json({ limit: '10mb' }));
+app.get(['/admin', '/index.html'], (req, res) => res.set('Cache-Control', 'no-store').sendFile(path.join(__dirname, 'index.html')));
+app.get('/', (req, res) => {
+  const draftId = req.query.import;
+  if (typeof draftId === 'string' && /^fi_[a-f0-9]{40}$/.test(draftId)) return res.redirect('/admin?import=' + draftId);
+  return res.sendFile(path.join(__dirname, 'view.html'));
+});
 app.get(['/view','/canbox'], (req, res) => res.sendFile(path.join(__dirname, 'view.html')));
 app.get('/view.webmanifest', (req, res) => res.json({ name:'Pocket OS 只读看板', short_name:'排期看板', start_url:'/view', scope:'/view', display:'standalone', theme_color:'#FAF7F2', background_color:'#FAF7F2', icons:[{src:'/icon-192.png',sizes:'192x192',type:'image/png'},{src:'/icon-512.png',sizes:'512x512',type:'image/png'}] }));
 for (const file of ['workflow.js','timeline.js','viewer.js','viewer.css','workbench.js','workbench.css','editor.js','imports.js','imports.css','calendar-download.js','sync-merge.js','draft-store.js','canbox-model.js'])
@@ -492,14 +502,21 @@ app.post('/api/settings', async (req, res) => {
   }
 });
 
-// ── POST /api/data — 全量保存（兼容旧前端 + 导入）──
+function parseBackupBody(req, res, next) {
+  backupJson(req, res, error => {
+    if (!error) return next();
+    if (error.type === 'entity.too.large') return res.status(413).json({ success: false, error: BACKUP_SIZE_ERROR });
+    if (error.type === 'entity.parse.failed') return res.status(400).json({ success: false, error: '备份文件不是有效的 JSON' });
+    next(error);
+  });
+}
+
+// ── POST /api/data — 在管理权限下从备份恢复全部项目和设置 ──
 app.post('/api/data', async (req, res) => {
   try {
     const topics = topicsForRestore(req.body);
     const settings = sanitizeSettings(settingsForRestore(req.body.settings));
-    const state = await withMutationLock(async () => {
-      await backupStore.recover();
-      const previous = await backupStore.currentState();
+    const { state, previousSettingsDamaged } = await withMutationLock(() => backupStore.replace(previous => {
       const syncEpoch = crypto.randomUUID();
       const timestamp = Date.now();
       const nextState = { version: BUILD_VERSION, lastModified: new Date(timestamp).toISOString(), settings,
@@ -507,13 +524,12 @@ app.post('/api/data', async (req, res) => {
       const nextTopics = topics.map(topic => ({ ...topic, _version: timestamp, _syncEpoch: syncEpoch,
         updatedAt: typeof topic.updatedAt === 'string' && Number.isFinite(Date.parse(topic.updatedAt))
           ? topic.updatedAt : nextState.lastModified }));
-      await backupStore.replace(nextTopics, nextState, previous);
-      return nextState;
-    });
+      return { topics: nextTopics, state: nextState };
+    }));
 
     broadcastSSE('full-sync', { lastModified: state.lastModified, topicCount: topics.length });
     res.json({ success: true, message: '备份已完整恢复', lastModified: state.lastModified, topicCount: topics.length,
-      settingsEpoch: state.settingsEpoch });
+      settingsEpoch: state.settingsEpoch, previousSettingsDamaged });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, error: err.message });
   }
@@ -526,21 +542,27 @@ function sanitizeSettings(settings) {
   return clean;
 }
 
-function sendBackup(res, state, topics, label, at = new Date().toISOString()) {
+function sendBackup(res, { state, topics, label, at = new Date().toISOString(), settingsUnavailable = false }) {
   // Never produce an apparently successful backup that cannot be restored.
   topicsForRestore({ topics });
   const settings = sanitizeSettings(settingsForRestore(state?.settings ?? { theme: 'beige-light' }));
   const data = { version: state?.version || BUILD_VERSION, lastModified: state?.lastModified || at, settings, topics };
+  if (settingsUnavailable) data.settingsUnavailable = true;
+  const body = JSON.stringify(data);
+  if (Buffer.byteLength(body) > MAX_BACKUP_BYTES) {
+    return res.status(413).json({ success: false, error: BACKUP_SIZE_ERROR });
+  }
+  if (settingsUnavailable) res.setHeader('X-Pocket-Backup-Settings', 'unavailable');
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Content-Disposition', `attachment; filename="pocket-os-${label}-${at.slice(0,10)}.json"`);
-  res.send(JSON.stringify(data, null, 2));
+  res.send(body);
 }
 
 // ── GET /api/export — 导出服务器已保存的完整 JSON ──
 app.get('/api/export', async (req, res) => {
   try {
     const [state, topics] = await withMutationLock(() => Promise.all([backupStore.currentState(), readAllTopics()]));
-    sendBackup(res, state, topics, 'backup');
+    sendBackup(res, { state, topics, label: 'backup' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -550,7 +572,7 @@ app.get('/api/backups/pre-restore', async (req, res) => {
   try {
     const snapshot = await withMutationLock(() => backupStore.previous());
     if (!snapshot) return res.status(404).json({ error: '尚无恢复前快照' });
-    sendBackup(res, snapshot.state, snapshot.topics, 'pre-restore', snapshot.createdAt);
+    sendBackup(res, { ...snapshot, label: 'pre-restore', at: snapshot.createdAt });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

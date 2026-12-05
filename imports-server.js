@@ -130,7 +130,7 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
   function confirmedMapping(stored) {
     return stored?.updatedBy === 'editor' ? Object.fromEntries(mappingEntries(stored.mapping)) : null;
   }
-  async function reviewableFields(payload) {
+  async function reviewablePayload(payload) {
     const configured = confirmedMapping(await readJson(mappingPath(payload.source), null)) || {};
     const fields = { ...payload.fields }, issues = [];
     for (const key of Object.keys(fields)) {
@@ -143,10 +143,16 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
         delete fields[key];
       }
     }
-    return { payload: { ...payload, fields }, issues };
+    const nodes = payload.nodes.filter(node => {
+      const expected = configured['step:' + node.key];
+      if (!expected || expected === node.sourceNodeId) return true;
+      issues.push({ key: node.key, message: M.steps[node.key][0] + '的来源节点 ID 与已确认的映射 ' + expected + ' 不一致' });
+      return false;
+    });
+    return { payload: { ...payload, fields, nodes }, issues };
   }
-  async function requireApprovedFieldIds(payload) {
-    const { issues } = await reviewableFields(payload);
+  async function requireApprovedSourceIds(payload) {
+    const { issues } = await reviewablePayload(payload);
     if (issues.length) M.fail(issues.map(issue => issue.message).join('；') + '，请核对飞书元数据后重新提交');
   }
   async function templateMapping(template, learn = false) {
@@ -231,10 +237,10 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
   agent.post('/imports/validate', route(async (req, res) => {
     try {
       const payload = M.normalize(req.body);
-      await lock(() => requireApprovedFieldIds(payload));
+      await lock(() => requireApprovedSourceIds(payload));
       res.json({
         valid: true,
-        message: '数据格式和字段映射校验通过',
+        message: '数据格式、字段和节点映射校验通过',
         normalizedPayload: { ...payload, fields: Object.fromEntries(Object.entries(payload.fields)
           .map(([key, value]) => [key, value === '' ? null : value])) }
       });
@@ -262,14 +268,14 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
         return { item: await recover(existing, await readTopics()), repeated: true };
       }
       const payload = M.normalize(req.body), digest = hash(JSON.stringify(payload));
-      await requireApprovedFieldIds(payload);
+      await requireApprovedSourceIds(payload);
       if ((await drafts()).filter(d => d.status === 'pending').length >= 250) M.fail('待确认导入已达 250 条，请先处理或忽略已有记录', 409);
       const item = { id, digest, owner: config.id, payload, status: 'pending', receivedAt: new Date().toISOString() };
       await write(draftPath(id), item);
       return { item, repeated: false };
     });
     broadcast('import-update', {});
-    res.status(result.repeated ? 200 : 201).json({ ...summary(result.item), reviewPath: '/?import=' + result.item.id, repeated: result.repeated });
+    res.status(result.repeated ? 200 : 201).json({ ...summary(result.item), reviewPath: '/admin?import=' + result.item.id, repeated: result.repeated });
   }));
   agent.get('/imports/:id', route(async (req, res) => {
     const item = await lock(async () => {
@@ -379,7 +385,7 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
     const result = await lock(async () => {
       const topics = await readTopics(), item = await recover(await draft(req.params.id), topics);
       const bound = topics.find(t => t.feishuBinding && M.sourceKey(t.feishuBinding.source) === M.sourceKey(item.payload.source));
-      const fieldIssues = item.status === 'pending' ? (await reviewableFields(item.payload)).issues : [];
+      const fieldIssues = item.status === 'pending' ? (await reviewablePayload(item.payload)).issues : [];
       return { ...summary(item), payload: item.payload, boundTopicId: bound?.id || null, fieldIssues };
     });
     res.json(result);
@@ -426,7 +432,7 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
         if (topics.some(t => t.id === topic.id)) M.fail('目标项目已存在，请选择绑定或提交新记录', 409);
       }
       checkBinding(topic, item.payload, topics);
-      const { payload, issues: fieldIssues } = await reviewableFields(item.payload);
+      const { payload, issues: fieldIssues } = await reviewablePayload(item.payload);
       const rows = M.rowsFor(topic, payload, req.body.mode);
       // The human-selected new name wins over the Agent's suggested title.
       if (req.body.mode === 'create') {
@@ -450,15 +456,15 @@ module.exports = function createImportService({ dataDir, passwordEnabled, lock, 
       if (p.mode === 'create') { if (topic) M.fail('目标项目已存在', 409); topic = p.newTopic; }
       else if (!topic || (topic._version || 0) !== p.topicVersion) M.fail('项目已被修改或删除，请重新预览', 409);
       checkBinding(topic, item.payload, topics);
-      const { issues } = await reviewableFields(item.payload);
-      if (!M.same(p.fieldIssues, issues)) M.fail('预览后字段映射已变更，请重新预览', 409);
+      const { payload, issues } = await reviewablePayload(item.payload);
+      if (!M.same(p.fieldIssues, issues)) M.fail('预览后来源映射已变更，请重新预览', 409);
       const applied = M.applyRows(topic, p.rows, req.body.selected, req.body);
       const at = new Date().toISOString(), next = applied.topic;
       const previousBinding = topic.feishuBinding && M.templateKey(topic.feishuBinding.source) === M.templateKey(item.payload.source)
         ? topic.feishuBinding : {};
       next.feishuBinding = { source: item.payload.source, lastImportedAt: at,
         lastSourceValues: { ...(previousBinding.lastSourceValues || {}), ...applied.values },
-        mapping: { ...(previousBinding.mapping || {}), ...applied.mapping }, nodeStates: item.payload.nodes };
+        mapping: { ...(previousBinding.mapping || {}), ...applied.mapping }, nodeStates: payload.nodes };
       const version = (topic._version || 0) + 1;
       next.integrationReceipts = [...(topic.integrationReceipts || []), { draftId: item.id, previewId: p.id, version, at }].slice(-1000);
       addHistory(next, { id: crypto.randomUUID(), kind: 'import', at, source: item.payload.source,

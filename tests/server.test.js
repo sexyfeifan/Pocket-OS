@@ -7,13 +7,15 @@ const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
 
+const password = 'fixture-editor-password';
+const authorization = 'Basic ' + Buffer.from('editor:' + password).toString('base64');
 let child;
 let dataDir;
 let baseUrl;
 
 async function freePort() {
   const server = net.createServer();
-  await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', err => err ? reject(err) : resolve()));
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   await new Promise(resolve => server.close(resolve));
   return port;
@@ -22,7 +24,7 @@ async function freePort() {
 async function waitForServer() {
   for (let i = 0; i < 120; i++) {
     try {
-      const res = await fetch(`${baseUrl}/api/system`);
+      const res = await request('/api/system');
       if (res.ok) return;
     } catch {}
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -30,8 +32,12 @@ async function waitForServer() {
   throw new Error('test server did not start');
 }
 
+function request(pathname, options = {}) {
+  return fetch(baseUrl + pathname, { ...options, headers: { authorization, ...options.headers } });
+}
+
 async function json(pathname, options = {}) {
-  const res = await fetch(baseUrl + pathname, options);
+  const res = await request(pathname, options);
   const body = await res.json();
   return { res, body };
 }
@@ -42,7 +48,8 @@ test.before(async () => {
   baseUrl = `http://127.0.0.1:${port}`;
   child = spawn(process.execPath, ['server.js'], {
     cwd: path.resolve(__dirname, '..'),
-    env: { ...process.env, PORT: String(port), POCKET_OS_DATA_DIR: dataDir },
+    env: { ...process.env, PORT: String(port), POCKET_OS_DATA_DIR: dataDir,
+      POCKET_OS_PASSWORD: password, POCKET_OS_VIEW_PASSWORD: '' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   await waitForServer();
@@ -217,4 +224,43 @@ test('日志查询按最新记录优先返回', async () => {
   }
   const logs = await json(`/api/logs?date=${date}&page=1`);
   assert.deepEqual(logs.body.logs.slice(0, 2).map(log => log.action), ['second', 'first']);
+});
+
+test('有效备份可以恢复损坏设置，恢复前项目仍能下载，损坏原件仅保存在磁盘', async () => {
+  const original = (await json('/api/data')).body.topics;
+  const stateFile = path.join(dataDir, 'app_state.json');
+  const damaged = Buffer.from('{"test":"original incomplete text');
+  await fsp.writeFile(stateFile, damaged);
+  assert.equal((await json('/api/export')).res.status, 500);
+
+  const restored = await json('/api/data', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ settings: { theme: 'beige-light' }, topics: [{ id: 'recovery_sample', title: '恢复的选题' }] }) });
+  assert.equal(restored.res.status, 200);
+  assert.equal(restored.body.previousSettingsDamaged, true);
+  assert.equal((await json('/api/data')).body.topics[0].id, 'recovery_sample');
+
+  const previous = await json('/api/backups/pre-restore');
+  assert.equal(previous.res.headers.get('x-pocket-backup-settings'), 'unavailable');
+  assert.equal(previous.body.settingsUnavailable, true);
+  assert.deepEqual(previous.body.topics, original);
+  assert.deepEqual(previous.body.settings, { theme: 'beige-light' });
+  const marker = JSON.parse(await fsp.readFile(path.join(dataDir, '.restore-last.json'), 'utf8'));
+  assert.deepEqual(await fsp.readFile(path.join(dataDir, '.restore-' + marker.id, 'previous-app-state.json')), damaged);
+});
+
+test('导出的超过 10 MiB 的备份可以直接恢复', async () => {
+  const tmlNote = '拍摄'.repeat(500_000);
+  for (let i = 0; i < 4; i++) {
+    const id = 'large_export_' + i;
+    const result = await json('/api/topic/' + id, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, title: '虚构项目 ' + i, tmlNote, productionSteps: [] }) });
+    assert.equal(result.res.status, 200);
+  }
+  const download = await request('/api/export');
+  assert.equal(download.status, 200);
+  const backup = await download.text();
+  assert(Buffer.byteLength(backup) > 10 * 1024 * 1024);
+  const restored = await json('/api/data', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: backup });
+  assert.equal(restored.res.status, 200);
+  assert.equal(restored.body.topicCount, 5);
 });

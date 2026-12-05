@@ -2,6 +2,15 @@
 
 面向内容创作者的全生命周期排期管理系统。每个节点独立安排日期，支持并行工序。Canbox 仅导入真实拍摄日期，不推算其他节点。
 
+## 版本与运行方式
+
+| 版本 | 来源 | 适用场景 |
+| --- | --- | --- |
+| 源码 **v1.9.26** | `main` 或 GitHub 标签 `v1.9.26` | 从源码构建及验证当前版本。 |
+| Docker 镜像 **1.9.26** | `sexyfeifan/pocket-os:1.9.26`，Linux amd64 / arm64 | 在 Docker 或 NAS 使用固定版本。拉取前可以查看 Docker Hub 标签；也可从 GitHub Release 下载镜像并运行 `docker load`。 |
+
+功能、权限和配置说明以 v1.9.26 为准。此前于 2026-12-04 核验 Docker Hub 的 `latest` 与 `1.9.21` 指向同一镜像。[更新记录](CHANGELOG.md) · [Docker Hub 标签](https://hub.docker.com/r/sexyfeifan/pocket-os/tags) · [GitHub 发布](https://github.com/sexyfeifan/pocket-os/releases)
+
 ## 功能特性
 
 - **手动排期优先**：修改发布日期、工序顺序或新增工序时，不会擅自改动其他日期
@@ -16,32 +25,36 @@
 - **工序设置**：自定义标准制作流程，拖拽排序，颜色选择
 - **数据持久化**：Docker Volume 挂载，JSON 文件存储
 
+根地址默认展示全局只读看板。编辑者可从「登录编辑」进入工作台。TML 保留跨年日期、多段拍摄和日期备注，飞书候选核对已确认的字段与节点映射。
+
 ## 快速开始
 
-### Docker Compose（推荐）
+### 从当前源码构建隔离测试实例
 
-要测试当前仓库里的 v1.9.25 源码，可先在项目目录构建本地镜像：
+在项目目录构建本地镜像，再使用独立数据卷试用。
 
 ```bash
-docker build -t pocket-os:1.9.25 .
-docker run -d -p 8080:8080 --name pocket-os-test \
-  -v pocket-os-data:/app/data \
-  pocket-os:1.9.25
+docker build -t pocket-os:1.9.26 .
+docker run -d -p 127.0.0.1:18080:8080 --name pocket-os-test \
+  -e POCKET_OS_PASSWORD=local-test-password \
+  -v pocket-os-test-data:/app/data \
+  pocket-os:1.9.26
 ```
 
-下面的 `latest` 示例适用于镜像发布后部署：
+访问 `http://127.0.0.1:18080` 查看看板，点击「登录编辑」进入工作台。测试使用 `pocket-os-test-data` 卷。
 
-创建 `docker-compose.yml`：
+### 使用公开镜像部署（Docker Compose）
+
+仓库中的 `docker-compose.yml` 固定到 `1.9.26`。在 Compose 目录的 `.env` 中设置 `POCKET_OS_PASSWORD`，然后启动服务。
 
 ```yaml
 services:
   pocket-os:
-    image: sexyfeifan/pocket-os:latest
+    image: sexyfeifan/pocket-os:1.9.26
     environment:
       POCKET_OS_PASSWORD: ${POCKET_OS_PASSWORD:-}
       POCKET_OS_VIEW_PASSWORD: ${POCKET_OS_VIEW_PASSWORD:-}
-      POCKET_OS_PUBLIC_VIEW: "${POCKET_OS_PUBLIC_VIEW:-false}"
-      POCKET_OS_API_RATE_LIMIT: "${POCKET_OS_API_RATE_LIMIT:-240}"
+      POCKET_OS_PUBLIC_VIEW: "${POCKET_OS_PUBLIC_VIEW:-true}"
     ports:
       - "8080:8080"
     volumes:
@@ -66,16 +79,16 @@ docker compose up -d
 docker run -d -p 8080:8080 --name pocket-os \
   -v pocket-os-data:/app/data \
   --restart always \
-  sexyfeifan/pocket-os:latest
+  sexyfeifan/pocket-os:1.9.26
 ```
 
 ### 本地开发
 
 ```bash
-git clone https://github.com/sexyfeifan/Pocket-OS.git
-cd Pocket-OS
-npm install
-npm start
+git clone --branch v1.9.26 https://github.com/sexyfeifan/pocket-os.git
+cd pocket-os
+npm ci
+POCKET_OS_PASSWORD=local-test-password npm start
 # 打开 http://localhost:8080
 ```
 
@@ -87,7 +100,7 @@ npm start
 docker run -d -p 8080:8080 --name pocket-os \
   -v /volume1/docker/pocket-os/data:/app/data \
   --restart always \
-  sexyfeifan/pocket-os:latest
+  sexyfeifan/pocket-os:1.9.26
 ```
 
 ### 威联通 QTS
@@ -96,7 +109,7 @@ docker run -d -p 8080:8080 --name pocket-os \
 docker run -d -p 8080:8080 --name pocket-os \
   -v /share/CACHEDEV1_DATA/docker/pocket-os/data:/app/data \
   --restart always \
-  sexyfeifan/pocket-os:latest
+  sexyfeifan/pocket-os:1.9.26
 ```
 
 ## Canbox 通告集成
@@ -133,7 +146,7 @@ Pocket OS 支持从通告排期系统自动拉取拍摄安排。
 2. 直接选择节点的开始、结束日期；同日工序只需选择一天。前移/后移一天会整体移动当前节点并保持时长。
 3. 点击时间轴色块进入对应节点编辑；点击时间轴空格或项目月历日期安排节点、添加备注。
 4. 拍摄可添加多个独立段；拖动一个拍摄色块只移动该段，节点的前移/后移按钮则移动整组拍摄段。
-5. TML 先预览再应用，只更新列出的节点。可显式选择年份；过去月份不会自动猜成明年。
+5. TML 先预览再应用。复制或导出的工序行包含节点标识，可区分同名节点。旧文本中的名称若匹配多个节点，预览会提示并跳过该行。简写日期可手动选择年份。
 6. 修改自动保存；查看「已保存」提示后即可刷新。连续编辑按顺序保存，失败会重试；同步冲突由用户选择版本。
 
 升级不会自动重排既有项目。此前被错误移动的日期需要根据实际安排手动校正。
@@ -189,24 +202,19 @@ Pocket OS 支持从通告排期系统自动拉取拍摄安排。
 
 ### 对外只读分享
 
-设置管理密码后，工作台与看板默认要求登录。无管理密码的部署仍兼容本地免密使用，知道服务地址的人可以访问工作台，适用于私有本地环境。
-
-在 Compose 所在目录的本地 `.env` 中设置管理密码。需要把看板分享给同事时，再设置不同的查看密码，然后重新创建容器：
+根地址和 `/view` 默认公开只读看板，含项目排期、准备事项和日期备注。点击「登录编辑」会进入 `/admin`，浏览器登录用户名可填 `admin`，权限由密码区分。在 Compose 所在目录的 `.env` 中设置管理密码并重建容器。
 
 ```dotenv
 POCKET_OS_PASSWORD=替换为独立的管理密码
-POCKET_OS_VIEW_PASSWORD=替换为不同的查看密码
+POCKET_OS_VIEW_PASSWORD=
+POCKET_OS_PUBLIC_VIEW=true
 ```
 
 ```bash
 docker compose up -d pocket-os
 ```
 
-给只读用户分享 `/view` 地址与查看密码。浏览器登录用户名可任意填写，权限由密码区分。测试查看身份可使用无痕窗口或另一浏览器。看板包含全部项目的看板字段（含准备事项和日期备注），适用于有权查看这些信息的同事。修改查看密码并重建容器可撤销旧密码。公网访问使用 HTTPS。
-
-升级前依赖免密看板的部署，从 v1.9.22 起需设置查看密码，或者显式设置 `POCKET_OS_PUBLIC_VIEW=true` 并将查看密码留空。公开模式下，能访问站点的人都可读取看板数据。已设置的查看密码优先。
-
-只设置查看密码、未设置管理密码，或两者相同，服务器会拒绝启动。管理端侧栏显示当前访问保护状态。
+需要私密看板时，设置不同的 `POCKET_OS_VIEW_PASSWORD`，或设置 `POCKET_OS_PUBLIC_VIEW=false` 让看板使用管理密码。已配置的查看密码优先。升级前依赖原版默认私密看板的部署，请照此保留访问权限。只配置查看密码或使用相同的管理与查看密码会使服务拒绝启动。公网访问使用 HTTPS。
 
 ## 环境变量
 
@@ -214,9 +222,9 @@ docker compose up -d pocket-os
 |------|--------|------|
 | `PORT` | `8080` | 服务端口 |
 | `POCKET_OS_DATA_DIR` | `/app/data` | 自定义数据目录（测试或非 Docker 部署） |
-| `POCKET_OS_PASSWORD` | 空 | 管理密码；公网部署必须设置并使用 HTTPS |
+| `POCKET_OS_PASSWORD` | 空 | 管理密码。设置后启用工作台与编辑接口 |
 | `POCKET_OS_VIEW_PASSWORD` | 空 | 独立查看密码；要求同时设置不同的管理密码 |
-| `POCKET_OS_PUBLIC_VIEW` | `false` | 设置管理密码且查看密码留空时，显式允许匿名访问只读看板 |
+| `POCKET_OS_PUBLIC_VIEW` | `true` | 查看密码留空时允许匿名查看；设为 `false` 使用管理密码保护看板 |
 | `POCKET_OS_API_RATE_LIMIT` | `240` | 常规 API 每个连接来源每分钟的请求数上限。反向代理后可能共享配额；飞书 Agent 接口仍使用独立限流 |
 
 ## 导出到 Apple 日历
@@ -234,7 +242,7 @@ docker compose up -d pocket-os
 | 升级镜像 | ✅ |
 | 换设备访问 | ✅（同局域网） |
 
-工作台的「导出备份」下载服务器上已保存的选题和设置。服务器检查备份能否用于恢复；若有损坏文件，会显示错误和对应文件名。「导入恢复」先验证整个备份，再替换现有选题和设置。恢复后可从同一处下载上次恢复前快照。
+工作台的「导出备份」下载服务器已保存的选题和设置。「导入恢复」先验证整个备份，再替换现有选题和设置。JSON 导出和恢复均以 64 MiB 为上限，反向代理须允许相应大小的上传。超过上限时，停服备份整个持久化目录。若恢复前的设置文件已损坏，原件保留在服务器本次恢复前的快照目录。下载的快照仍包含当时的选题，设置采用默认值。
 
 飞书候选收件箱和 Agent 凭证摘要存放在 Volume 的 `integrations/`，不包含在界面的选题 JSON 备份中。迁移完整部署时请停服备份整个 Volume；管理密码仍从部署环境配置。选题 JSON 恢复不会恢复收件箱或撤销已处理记录，详见 [飞书接入与备份边界](docs/FEISHU_IMPORT.md)。
 
@@ -246,8 +254,8 @@ docker compose up -d pocket-os
 
 ## 版本规则
 
-- 当前版本：`1.9.25`
-- 后续修复版本每次增加 `0.0.1`，例如 `1.9.25 → 1.9.26 → 1.9.27`
+- 当前版本：`1.9.26`
+- 后续修复版本每次增加 `0.0.1`，例如 `1.9.26 → 1.9.27 → 1.9.28`
 
 ## 检查与发布
 

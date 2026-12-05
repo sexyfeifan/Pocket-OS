@@ -1074,7 +1074,8 @@
       ? '本机草稿无法保留，请等候服务器保存'
       : _topicConflicts.size || settingsConflict ? '有同步冲突待处理'
       : _savingTopics.size || savingPromise ? '保存中…' : pending ? '等待保存，可点击重试' : '已保存';
-    document.querySelectorAll('[data-save-status]').forEach(el => { el.textContent = status; });
+    const visibleStatus = _sseReadFailures ? status + ' · 同步暂缓' : status;
+    document.querySelectorAll('[data-save-status]').forEach(el => { el.textContent = visibleStatus; });
     const settingsButton = document.getElementById('review-settings-conflict');
     if (settingsButton) settingsButton.hidden = !settingsConflict;
   }
@@ -1250,6 +1251,28 @@
   // ── SSE 实时同步 ──
   let _sseSource = null;
   let _sseRefreshQueue = Promise.resolve();
+  let _sseReadTimer = null;
+  let _sseReadPending = null;
+  let _sseReading = false;
+  let _sseReadFailures = 0;
+  let _sseReadDelay = 0;
+
+  function queueSyncedTopics(restore = false) {
+    _sseReadPending = { restore: restore || Boolean(_sseReadPending?.restore) };
+    if (_sseReading || _sseReadTimer !== null || document.hidden) return;
+    _sseReadTimer = setTimeout(async () => {
+      _sseReadTimer = null;
+      if (document.hidden) return;
+      const pending = _sseReadPending;
+      _sseReadPending = null;
+      _sseReading = true;
+      try { await refreshSyncedTopics(_sseSource, pending); }
+      finally {
+        _sseReading = false;
+        if (_sseReadPending) queueSyncedTopics();
+      }
+    }, Math.max(100, _sseReadDelay));
+  }
 
   function refreshSyncedTopics(source, { id, restore = false } = {}) {
     _sseRefreshQueue = _sseRefreshQueue.then(async () => {
@@ -1258,14 +1281,21 @@
         if (savingPromise) await savingPromise;
         if (_sseSource !== source) return;
         commitsAtRead = _topicCommits;
-        const res = await fetch('/api/data');
-        if (!res.ok) return;
+        const res = await fetch('/api/data', { cache: 'no-store' });
+        if (!res.ok) {
+          const error = new Error('Unable to read current topics');
+          error.retryAfter = Number(res.headers?.get('Retry-After')) * 1000;
+          throw error;
+        }
         latest = await res.json();
-        if (!Array.isArray(latest.topics) || _sseSource !== source) return;
+        if (_sseSource !== source) return;
+        if (!Array.isArray(latest.topics)) throw new Error('Invalid topics');
       } while (savingPromise || commitsAtRead !== _topicCommits);
+      const restored = restore || Boolean(latest.settings && ownSettingEpoch(latest) !== ownSettingEpoch(appState));
       const remote = new Map(latest.topics.map(topic => [topic.id, topic]));
       const localById = new Map(appState.topics.map(topic => [topic.id, topic]));
       const ids = id ? [id] : new Set([...localById.keys(), ...remote.keys()]);
+      const nodeNameDraft = focusedEditorNodeName();
       let changed = false;
       for (const topicId of ids) {
         if (_deletingTopics.has(topicId)) continue;
@@ -1273,10 +1303,11 @@
         const server = remote.has(topicId) ? prepareSyncedTopic(remote.get(topicId), latest.lastModified) : null;
         const observed = _topicConflicts.get(topicId)?.serverTopic || local;
         if (server && observed && server._syncEpoch === observed._syncEpoch && topicVersion(server) <= topicVersion(observed)) continue;
+        keepRemovedNodeNameDraft(nodeNameDraft, local, server);
         const hasLocalWork = _dirtyTopics.has(topicId) || _topicConflicts.has(topicId);
         if (hasLocalWork) {
-          if (!server && !restore && !topicVersion(local) && !_topicBases.has(topicId)) continue;
-          reconcileRemoteTopic(topicId, server, { forceReview: restore && server ? 'restore' : '', batch: true });
+          if (!server && !restored && !topicVersion(local) && !_topicBases.has(topicId)) continue;
+          reconcileRemoteTopic(topicId, server, { forceReview: restored && server ? 'restore' : '', batch: true });
         } else applySyncedTopic(topicId, server, server, true);
         changed = true;
       }
@@ -1288,7 +1319,18 @@
         else { persistLocalDraft(); updateSaveStatus(); }
         renderAll();
       }
-    }).catch(() => {});
+      if (_sseReadFailures) {
+        _sseReadFailures = 0;
+        _sseReadDelay = 0;
+        updateSaveStatus();
+      }
+    }).catch(error => {
+      if (_sseSource !== source) return;
+      _sseReadFailures++;
+      _sseReadDelay = Math.max(Math.min(30000, 1000 * 2 ** Math.min(_sseReadFailures, 5)), error.retryAfter || 0);
+      updateSaveStatus();
+      queueSyncedTopics(restore);
+    });
     return _sseRefreshQueue;
   }
 
@@ -1298,12 +1340,11 @@
       _sseSource = new EventSource('/api/events');
       const source = _sseSource;
       _sseSource.onopen = () => { _sseRetryCount = 0; };
-      _sseSource.addEventListener('connected', () => refreshSyncedTopics(source));
-      for (const event of ['topic-update', 'topic-delete']) {
-        _sseSource.addEventListener(event, e => refreshSyncedTopics(source, { id: JSON.parse(e.data).id }));
+      for (const event of ['connected', 'topic-update', 'topic-delete', 'settings-update', 'full-sync']) {
+        source.addEventListener(event, () => {
+          if (_sseSource === source) queueSyncedTopics(event === 'full-sync');
+        });
       }
-      _sseSource.addEventListener('settings-update', () => refreshSyncedTopics(source));
-      _sseSource.addEventListener('full-sync', () => refreshSyncedTopics(source, { restore: true }));
       _sseSource.onerror = () => {
         if (_sseSource !== source) return;
         source.close(); _sseSource = null;
@@ -1329,7 +1370,9 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       logAction('data.export', null, { snapshot: previous ? 'pre-restore' : 'server' });
-      showToast(previous ? '已下载上次恢复前的快照' : '已下载服务器上保存的备份', 'success');
+      if (res.headers.get('X-Pocket-Backup-Settings') === 'unavailable') {
+        showToast('已下载恢复前的项目。原设置已损坏，快照使用默认设置。', 'warn', 7000);
+      } else showToast(previous ? '已下载上次恢复前的快照' : '已下载服务器上保存的备份', 'success');
     } catch (err) {
       showToast(err.message || '备份下载失败', 'error');
     }
@@ -1352,7 +1395,8 @@
       try { backup = JSON.parse(await file.text()); }
       catch { throw new Error('请选用有效的 JSON 备份文件'); }
       if (!Array.isArray(backup?.topics)) throw new Error('备份中缺少选题列表');
-      if (!confirm(`用备份中的 ${backup.topics.length} 个选题和设置替换服务器数据？可以下载本次恢复前的快照。`)) return;
+      const settingsNotice = backup.settingsUnavailable === true ? '\n此快照的原设置已损坏，恢复时将使用默认设置。' : '';
+      if (!confirm(`用备份中的 ${backup.topics.length} 个选题和设置替换服务器数据？可以下载本次恢复前的快照。${settingsNotice}`)) return;
 
       document.activeElement?.blur();
       dialog = workflowDialog('backup-restore-progress');
@@ -1367,12 +1411,13 @@
       const res = await fetch('/api/data', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(backup)
       });
-      const result = await res.json();
+      const result = await res.json().catch(() => null);
       if (!res.ok) {
         if (res.status < 500) stage = 'preparation';
-        throw new Error(result.error || '服务器拒绝恢复');
+        const rejected = res.status === 413 ? '上传超过服务器或反向代理的大小限制。请检查代理的上传配置。' : '服务器拒绝恢复';
+        throw new Error(result?.error || rejected);
       }
-      if (!result.success) throw new Error('服务器未确认提交');
+      if (!result?.success) throw new Error('服务器未确认提交');
       stage = 'committed';
       _topicCommits++;
       logAction('data.import', null, { topics: result.topicCount, file: file.name });
@@ -1397,6 +1442,7 @@
       renderAll();
       updateSaveStatus();
       message = '备份已恢复，页面已载入服务器数据。';
+      if (result.previousSettingsDamaged) message += '恢复前的设置文件已损坏，原文件保存在服务器数据目录的恢复前快照内。';
     } catch (err) {
       if (stage === 'committed') message = '服务器已恢复备份。' + err.message + '，请刷新页面重新读取。';
       else if (stage === 'submitted') message = '恢复结果尚未确认。请刷新页面核对。' + err.message;
@@ -2107,6 +2153,25 @@
 
   // ── 单选题编辑页 ──
   let renderedTopicId = null;
+  let replacingEditor = false;
+
+  function focusedEditorNodeName() {
+    const input = document.activeElement;
+    if (!input?.dataset?.nodeName || input.value === input.dataset.nodeBaseline) return null;
+    const { nodeTopic: topicId, nodeName: stepKey, nodeBaseline: before } = input.dataset;
+    return { topicId, stepKey, before, value: input.value };
+  }
+
+  function keepRemovedNodeNameDraft(draft, local, server) {
+    if (!draft || draft.topicId !== local?.id) return;
+    if (local._syncEpoch === server?._syncEpoch &&
+        (server?.productionSteps || []).some(step => step.key === draft.stepKey)) return;
+    const step = local.productionSteps.find(step => step.key === draft.stepKey);
+    const name = draft.value.trim();
+    if (!step || !name || name === step.name) return;
+    step.name = name;
+    markUpdated(local);
+  }
 
   function renderEditPage() {
     const topic = appState.topics.find(t => t.id === selectedTopicId);
@@ -2116,11 +2181,22 @@
       document.querySelectorAll('#edit-card-content [data-draft]').forEach(input=>drafts[input.id]=input.value);
       document.querySelectorAll('#edit-card-content details[data-remember]').forEach(d=>expanded[d.id]=d.open);
     }
+    const nodeNameDraft = sameTopic ? focusedEditorNodeName() : null;
     const focused=sameTopic && document.activeElement?.closest('#edit-card-content') ? document.activeElement.id : '';
     const selection=focused?[document.activeElement.selectionStart,document.activeElement.selectionEnd]:null;
     const x=sameTopic?document.getElementById('edit-gantt-wrapper')?.scrollLeft||0:0;
-    const el=document.getElementById('edit-card-content');el.innerHTML=projectEditorHtml(topic);
+    const el=document.getElementById('edit-card-content');
+    replacingEditor = true;
+    try { el.innerHTML=projectEditorHtml(topic); }
+    finally { replacingEditor = false; }
     Object.entries(drafts).forEach(([id,v])=>{const input=document.getElementById(id);if(input)input.value=v;});
+    if (nodeNameDraft?.topicId === topic.id) {
+      const input = document.getElementById('node-name-' + nodeNameDraft.stepKey);
+      if (input) {
+        input.value = nodeNameDraft.value;
+        input.dataset.nodeBaseline = nodeNameDraft.before;
+      }
+    }
     Object.entries(expanded).forEach(([id,open])=>{const d=document.getElementById(id);if(d)d.open=open;});
     document.getElementById('back-to-calendar').lastChild.textContent=workbenchReturn.view==='card'?'返回选题卡':'返回日历';
     renderedTopicId=topic.id;
@@ -2237,10 +2313,25 @@
     const t = appState.topics.find(t => t.id === id); if (!t) return;
     toggleStep(id, t.productionSteps.findIndex(s => s.key === stepKey));
   }
-  function updateStepName(id, index, value) {
-    const topic = appState.topics.find(t => t.id === id), step = topic?.productionSteps[index];
-    if (!step || !value.trim()) { renderAll(); return; }
-    step.name = value.trim(); markUpdated(topic); saveData();
+  function commitEditorNodeName(input) {
+    if (replacingEditor || !input.isConnected || input.value === input.dataset.nodeBaseline) return;
+    const { nodeTopic: id, nodeName: stepKey, nodeBaseline: before } = input.dataset;
+    const topic = appState.topics.find(t => t.id === id);
+    const step = topic?.productionSteps.find(s => s.key === stepKey);
+    if (!step) return;
+    const name = input.value.trim();
+    if (!name || name === step.name ||
+        (step.name !== before && !confirm(`此工序已在另一设备改名为「${step.name}」。要改为「${name}」吗？`))) {
+      input.value = input.dataset.nodeBaseline = step.name;
+      return;
+    }
+    input.value = input.dataset.nodeBaseline = name;
+    updateStepName(id, stepKey, name);
+  }
+  function updateStepName(id, stepKey, name) {
+    const topic = appState.topics.find(t => t.id === id), step = topic?.productionSteps.find(s => s.key === stepKey);
+    if (!step || !name || name === step.name) return;
+    step.name = name; markUpdated(topic); saveData();
     logAction('step.update', id, { action: 'rename', key: step.key, name: step.name }); renderAll();
   }
   function deleteStep(id, stepKey) {
@@ -3047,7 +3138,8 @@
       const status = showStatus && step.done ? ' ✓' : '';
       for (const [index, {start, end}] of ranges.entries()) {
         const segment = ranges.length > 1 ? ' ' + (index + 1) : '';
-        lines.push(step.name + segment + ' ' + (start === end ? start : start + ' ~ ' + end) + status);
+        const date = start === end ? start : start + ' ~ ' + end;
+        lines.push(step.name + segment + ' ' + date + status + ' [节点:' + step.key + ']');
         for (const [date, text] of notes) {
           if (date < start || date > end) continue;
           noteLines('  (' + date + ') ', text);
@@ -3209,6 +3301,8 @@
   const tmlNamedWithRemark = new RegExp('^(.+?)\\s+' + TML_PLAN_DATE + '\\s+([^\\s\\-–—~～至].*)$');
   const tmlDateFirst = new RegExp('^(' + TML_DATE + ')(?: {2}|\\s)(.*)$');
   const tmlDatedNote = new RegExp('^[（(](' + TML_DATE + ')[）)](?: |\\s)(.*)$');
+  const tmlNodeMarker = /\s+\[节点:([^\]]*)\]$/;
+  const tmlNodeKey = /^[a-z0-9_-]{1,150}$/i;
 
   function parseTmlDate(text, year) {
     const value = text.trim();
@@ -3235,19 +3329,32 @@
     return end && start <= end ? { start, end } : null;
   }
 
-  function tmlStepKey(name, defs) {
+  function tmlNamedStepKeys(name, defs) {
     const lower = name.toLowerCase();
-    const exact = defs.find(step => step.name.toLowerCase() === lower);
-    if (exact) return exact.key;
     const withoutSegment = lower.replace(/\s+\d+$/, '');
-    if (withoutSegment !== lower && defs.some(step => step.key === 'shoot' && step.name.toLowerCase() === withoutSegment)) return 'shoot';
-    if (TML_NOTE_KEYWORDS.some(word => lower.includes(word))) return null;
-    return TML_STEP_MAP.find(mapping => mapping.keys.some(alias => lower.includes(alias)))?.stepKey;
+    return [...new Set(defs.filter(step => {
+      const label = String(step.name || '').toLowerCase();
+      return label === lower || (step.key === 'shoot' && label === withoutSegment);
+    }).map(step => step.key))];
+  }
+  function tmlStepKeys(name, marker, projectSteps, defs) {
+    if (marker && projectSteps.some(step => step.key === marker)) return [marker];
+    const projectKeys = tmlNamedStepKeys(name, projectSteps);
+    if (projectKeys.length) return projectKeys;
+    if (marker && [...defs, ...DEFAULT_STEP_DEFS].some(step => step.key === marker)) return [marker];
+    const configuredKeys = tmlNamedStepKeys(name, defs);
+    if (configuredKeys.length) return configuredKeys;
+    if (marker) return [];
+    const lower = name.toLowerCase();
+    if (TML_NOTE_KEYWORDS.some(word => lower.includes(word))) return [];
+    const alias = TML_STEP_MAP.find(mapping => mapping.keys.some(word => lower.includes(word)));
+    return alias ? [alias.stepKey] : [];
   }
 
   function parseTmlText(input, topic, year) {
-    const defs = [...(topic?.productionSteps || []), ...getStepDefs()];
+    const projectSteps = topic?.productionSteps || [], defs = getStepDefs();
     const steps = Object.create(null), notes = Object.create(null), warnings = [];
+    const conflictingSteps = new Set();
     const lines = input.split(/\r?\n/);
     let anchor = null, pending = null, notesSection = false, blankLines = 0;
     let inHeader = lines[0]?.trim().startsWith('【') && lines.some(line => /^-{3}\s*制作流程\s*-{3}$/.test(line.trim()));
@@ -3294,7 +3401,10 @@
 
       const explicitNote = original.trimStart().match(tmlDatedNote);
       const parenthesized = line.match(/^[（(](.*)[）)]$/);
-      const standalone = original.trimStart().match(tmlDateFirst);
+      const marker = notesSection || explicitNote || parenthesized ? null : line.match(tmlNodeMarker);
+      const plan = marker ? line.slice(0, marker.index) : line;
+      const markedPlan = marker && (plan.match(tmlNamedDate) || plan.match(tmlNamedWithRemark));
+      const standalone = markedPlan ? null : original.trimStart().match(tmlDateFirst);
       if (explicitNote || standalone || (parenthesized && anchor)) {
         const dated = explicitNote || standalone || parenthesized[1].match(tmlDateFirst);
         const date = dated
@@ -3316,7 +3426,7 @@
       }
       finishNote();
       if (/\s+未安排(?:\s+[✓✔])?$/.test(line)) continue;
-      const named = line.match(tmlNamedDate) || line.match(tmlNamedWithRemark);
+      const named = markedPlan || line.match(tmlNamedDate) || line.match(tmlNamedWithRemark);
       const single = named && parseTmlDate(named[2], year);
       const range = named && (single ? {start: single, end: single} : parseTmlRange(named[2], year));
       if (!range) {
@@ -3325,7 +3435,16 @@
         continue;
       }
       anchor = range;
-      const name = named[1], key = tmlStepKey(name, defs);
+      if (marker && !tmlNodeKey.test(marker[1])) {
+        warnings.push('第' + (index + 1) + '行节点标识无效，已跳过。请核对复制的 TML。');
+        continue;
+      }
+      const name = named[1], keys = tmlStepKeys(name, marker?.[1], projectSteps, defs);
+      if (keys.length > 1) {
+        warnings.push('第' + (index + 1) + '行「' + name + '」匹配到多个节点，已跳过。请使用带节点标识的 TML，或先区分节点名称。');
+        continue;
+      }
+      const [key] = keys;
       if (!key) appendNote(range.start, name);
       else if (key === 'publish' && range.start !== range.end) warnings.push('第' + (index + 1) + '行发布节点只能选择一天');
       else if (key === 'shoot') {
@@ -3333,7 +3452,14 @@
         if (!segments.some(item => item.start === range.start && item.end === range.end)) segments.push(range);
         segments.sort((a, b) => a.start.localeCompare(b.start));
         steps.shoot = { startDate: segments[0].start, endDate: segments.at(-1).end, segments, name };
-      } else steps[key] = { startDate: range.start, endDate: range.end, name };
+      } else if (!conflictingSteps.has(key)) {
+        const previous = steps[key];
+        if (previous && (previous.startDate !== range.start || previous.endDate !== range.end)) {
+          delete steps[key];
+          conflictingSteps.add(key);
+          warnings.push('第' + (index + 1) + '行「' + name + '」与前面列出的同一节点日期不同，已跳过该节点。请为该节点保留一组日期。');
+        } else steps[key] = { startDate: range.start, endDate: range.end, name };
+      }
       if (named[3]) appendNote(range.start, named[3], true);
     }
     finishNote();
@@ -3363,11 +3489,13 @@
       Object.entries(steps).forEach(([key, s]) => {
         const previous = current.find(item => item.key === key);
         const name = previous?.name || defs.find(d => d.key === key)?.name || s.name;
+        const duplicate = previous && current.some(item => item.key !== key && String(item.name || '').toLowerCase() === name.toLowerCase());
+        const label = duplicate ? name + '（第 ' + (current.indexOf(previous) + 1) + ' 个节点）' : name;
         const ranges = s.segments || [{ start: s.startDate, end: s.endDate }];
         s.selected = !previous?.skipped;
         const before = PocketWorkflow.plannedRangeText(previous?.ranges || [], previous?.skipped);
         const after = PocketWorkflow.plannedRangeText(ranges, previous?.skipped);
-        html += `<label class="review-row"><input type="checkbox" ${s.selected?'checked':''} onchange="tmlParsed.steps['${escapeHtml(key)}'].selected=this.checked"><div><strong>${escapeHtml(name)}</strong><p>当前：${escapeHtml(before)}</p><p>应用后：${escapeHtml(after)}</p></div></label>`;
+        html += `<label class="review-row"><input type="checkbox" ${s.selected?'checked':''} onchange="tmlParsed.steps['${escapeHtml(key)}'].selected=this.checked"><div><strong>${escapeHtml(label)}</strong><p>当前：${escapeHtml(before)}</p><p>应用后：${escapeHtml(after)}</p></div></label>`;
       });
       html += '</div></div>';
     }
@@ -3381,7 +3509,7 @@
     }
 
     if (warnings.length) {
-      html += '<div class="text-xs text-coffee-light">';
+      html += '<div class="text-xs text-coffee-light" role="status">';
       warnings.forEach(w => html += `<div>${escapeHtml(w)}</div>`);
       html += '</div>';
     }
@@ -3530,7 +3658,12 @@
   // ── 初始化 ──
   loadData().then(() => { switchView('calendar'); connectSSE(); PocketImports.start(); });
   setInterval(refreshWorkflowClock,30000);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshWorkflowClock();});
+  setInterval(() => { if (!document.hidden) queueSyncedTopics(); }, 60000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    refreshWorkflowClock();
+    queueSyncedTopics();
+  });
   document.addEventListener('keydown', e => {
     if (document.querySelector('dialog[open]')) return;
     if ((e.metaKey||e.ctrlKey) && e.key==='s') { e.preventDefault(); document.activeElement?.blur(); flushSave(); }

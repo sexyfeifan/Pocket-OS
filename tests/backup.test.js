@@ -12,6 +12,7 @@ const feishuFixture = require('./import-fixture');
 
 const postState = (name, snapshot = 0) => ({ lastModified: '2026-05-06T00:00:00.000Z', settings: { theme: name }, settingsVersion: snapshot });
 const topic = id => ({ id, title: id, productionSteps: [] });
+const replace = (store, topics, state) => store.replace(() => ({ topics, state }));
 
 async function testStore(t, write = null) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pocket-backup-test-'));
@@ -29,8 +30,8 @@ async function testStore(t, write = null) {
 test('恢复保留一份完整的恢复前快照，下一次替换上一份快照', async t => {
   const { dir, store } = await testStore(t);
   assert.equal(await store.previous(), null);
-  await store.replace([topic('first')], postState('old'), null);
-  await store.replace([topic('second')], postState('new', 1), await store.currentState());
+  await replace(store, [topic('first')], postState('old'));
+  await replace(store, [topic('second')], postState('new', 1));
   const previous = await store.previous();
   assert.deepEqual(previous.topics, [topic('first')]);
   assert.deepEqual(previous.state, postState('old'));
@@ -41,8 +42,8 @@ test('恢复保留一份完整的恢复前快照，下一次替换上一份快�
 test('恢复在更新设置后被中断时，重启回到原先的话题与设置并保留上次快照', async t => {
   const { store, atomic } = await testStore(t);
   const earlier = postState('earlier'), current = postState('current', 1), pending = postState('pending', 2);
-  await store.replace([topic('earlier')], earlier, null);
-  await store.replace([topic('current')], current, earlier);
+  await replace(store, [topic('earlier')], earlier);
+  await replace(store, [topic('current')], current);
   const id = randomUUID(), dirs = store.workspace(id);
   await fs.mkdir(dirs.staged, { recursive: true });
   await atomic(path.join(dirs.staged, 'pending.json'), topic('pending'));
@@ -67,12 +68,49 @@ test('持久化提交点失败会回滚选题和设置，旧快照仍可用', as
     return write(file, value);
   });
   const old = postState('old');
-  await store.replace([topic('old')], old, null);
+  await replace(store, [topic('old')], old);
   fail = true;
-  await assert.rejects(store.replace([topic('new')], postState('new'), old), /symbolic commit failure/);
+  await assert.rejects(replace(store, [topic('new')], postState('new')), /symbolic commit failure/);
   assert.deepEqual(await store.currentState(), old);
   assert.deepEqual(await readTopicDirectory(store.topics), [topic('old')]);
   assert.deepEqual((await store.previous()).topics, []);
+});
+
+test('现有设置损坏也可以恢复，提交后的快照保留原始字节', async t => {
+  const { store } = await testStore(t);
+  await replace(store, [topic('old')], postState('old'));
+  const damaged = Buffer.from([0x7b, 0xff, 0x0a]);
+  await fs.writeFile(store.state, damaged);
+  await assert.rejects(store.currentState(), /应用设置读取失败/);
+
+  const result = await store.replace(previous => {
+    assert.equal(previous, null);
+    return { topics: [topic('new')], state: postState('new') };
+  });
+  assert.equal(result.previousSettingsDamaged, true);
+  assert.deepEqual(await store.currentState(), postState('new'));
+  const archived = await store.previous();
+  assert.equal(archived.settingsUnavailable, true);
+  assert.equal(archived.state, null);
+  assert.deepEqual(archived.topics, [topic('old')]);
+  const { id } = JSON.parse(await fs.readFile(store.lastSnapshot, 'utf8'));
+  assert.deepEqual(await fs.readFile(store.workspace(id).previousState), damaged);
+});
+
+test('恢复在提交点失败时，回滚逐字节恢复损坏设置与原项目', async t => {
+  let fail = false;
+  const { store } = await testStore(t, (file, value, write) => {
+    if (fail && file.endsWith('.restore-last.json')) throw new Error('simulated snapshot commit failure');
+    return write(file, value);
+  });
+  const damaged = Buffer.from([0x00, 0xff, 0x0a]);
+  await replace(store, [topic('old')], postState('old'));
+  await fs.writeFile(store.state, damaged);
+  fail = true;
+  await assert.rejects(replace(store, [topic('new')], postState('new')), /simulated snapshot commit failure/);
+  assert.deepEqual(await fs.readFile(store.state), damaged);
+  assert.deepEqual(await readTopicDirectory(store.topics), [topic('old')]);
+  await assert.rejects(fs.stat(store.journal), { code: 'ENOENT' });
 });
 
 test('验证兼容旧备份的简单项目，并保留飞书、日历备注与历史', () => {

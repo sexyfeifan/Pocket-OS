@@ -262,7 +262,7 @@ var PocketImports = (() => {
     const body = { mode:$('import-mode').value, topicId:$('import-topic').value, title:$('import-title').value.trim() };
     const p = await request('/imports/' + state.item.id + '/preview', 'POST', body);
     state.preview = p; state.mode = body.mode;
-    const fieldNotice = p.fieldIssues?.length ? '<div class="import-warning" role="status"><p>以下字段需由 Agent 核对后重新提交。其余字段和节点可继续确认。</p><ul>' +
+    const fieldNotice = p.fieldIssues?.length ? '<div class="import-warning" role="status"><p>以下字段或节点需由 Agent 核对后重新提交。其余内容可继续确认。</p><ul>' +
       p.fieldIssues.map(issue => '<li>' + esc(issue.message) + '</li>').join('') + '</ul></div>' : '';
     const html = '<p class="workflow-help">只应用勾选项。已有值默认保留，空值不自动清空；未勾选的节点、备注、Canbox 绑定、完成和异常状态都不改变。</p>' +
       fieldNotice + '<div class="import-differences">' + p.rows.map((r, i) => '<article class="import-difference' + (r.conflict || r.options ? ' import-conflict' : '') + '">' +

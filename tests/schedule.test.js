@@ -52,6 +52,7 @@ function app({ storage = memoryStorage(), session = memoryStorage(), navigation 
   vm.runInContext(workbench.slice(0,workbench.lastIndexOf('initWorkbench();')), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname,'..','editor.js'),'utf8'),context);
   vm.runInContext(code.slice(0, code.indexOf('  // ── 初始化 ──')), context);
+  const realEditorRender = vm.runInContext('renderEditPage', context);
   vm.runInContext(`renderAll = renderEditPage = renderTopicList = refreshScheduleViews = refreshWorkflowStatus = showToast = logAction = switchView = loadSystemInfo = initMobile = () => {};
     appState.topics = [{id:'test', title:'Example', _version:0, publishDate:'2026-09-20', preparationTasks:[], productionSteps:[
       {key:'script',name:'脚本',startDate:'2026-09-01',endDate:'2026-09-02',duration:2,done:true},
@@ -60,7 +61,7 @@ function app({ storage = memoryStorage(), session = memoryStorage(), navigation 
       {key:'custom_review',name:'审片',startDate:'2026-09-12',endDate:'2026-09-12',duration:1},
       {key:'publish',name:'发布',startDate:'2026-09-20',endDate:'2026-09-20',duration:1}
     ]}]; selectedTopicId = 'test';`, context);
-  return { context, element, run: code => vm.runInContext(code, context),
+  return { context, element, realEditorRender, run: code => vm.runInContext(code, context),
     data: () => JSON.parse(vm.runInContext('JSON.stringify(appState.topics[0])', context)) };
 }
 
@@ -345,6 +346,90 @@ test('保存中继续编辑会顺序保存，版本号连续，不取消在途�
 
 const reply = (body, status = 200) => ({ ok: status < 300, status, json: async () => structuredClone(body) });
 
+test('工作台合并 SSE 通知，读取失败等待 Retry-After 并自动恢复最新项目', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  const updated = { ...base, _version: 2, title: '服务器新名称' };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  let requests = 0;
+  const timer = [];
+  a.context.fetch = async () => ++requests === 1
+    ? { ok: false, status: 429, headers: { get: key => key === 'Retry-After' ? '6' : null } }
+    : reply({ topics: [updated] });
+  a.context.setTimeout = (run, delay) => {
+    timer.push({ run, delay });
+    return timer.length;
+  };
+  a.run('queueSyncedTopics(); queueSyncedTopics()');
+  assert.equal(timer.length, 1);
+  await timer.shift().run();
+  assert.equal(requests, 1);
+  assert.equal(a.data().title, base.title);
+  assert.equal(a.run('_sseReadFailures'), 1);
+  assert.equal(timer.length, 1);
+  assert.equal(timer[0].delay, 6000);
+  await timer.shift().run();
+  assert.equal(requests, 2);
+  assert.equal(a.data().title, updated.title);
+  assert.equal(a.run('_sseReadFailures'), 0);
+  assert.equal(timer.length, 0);
+});
+
+test('跨设备调整节点顺序和名称时，保留聚焦的输入并核对同字段更改', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  const oldInput = {
+    id: 'node-name-acopy', dataset: { nodeTopic:'test', nodeName:'acopy', nodeBaseline:'ACO' },
+    value:'本机剪辑草稿', selectionStart:3, selectionEnd:4, closest:() => true
+  };
+  const newInput = a.element(oldInput.id);
+  newInput.dataset = { nodeTopic:'test', nodeName:'acopy', nodeBaseline:'远端剪辑' };
+  newInput.isConnected = true;
+  newInput.setSelectionRange = (...range) => { newInput.selection = range; };
+  a.context.document.activeElement = oldInput;
+  a.element('back-to-calendar').lastChild = {};
+  a.context.actualEditorRender = a.realEditorRender;
+  a.run("renderedTopicId = 'test'; ganttStartDate = '2026-09-01'; renderAll = renderEditPage = actualEditorRender; _sseSource = {}");
+  const steps = structuredClone(base.productionSteps);
+  const [renamed] = steps.splice(2, 1);
+  renamed.name = '远端剪辑';
+  steps.splice(1, 0, renamed);
+  a.context.fetch = async () => reply({ topics: [{ ...base, _version: 2, productionSteps: steps }] });
+  await a.run("refreshSyncedTopics(_sseSource, { id:'test' })");
+  assert.equal(a.data().productionSteps[1].key, 'acopy');
+  assert.equal(newInput.value, oldInput.value);
+  assert.equal(newInput.dataset.nodeBaseline, 'ACO');
+  assert.deepEqual(newInput.selection, [3, 4]);
+  let confirmation;
+  a.context.confirm = message => { confirmation = message; return false; };
+  a.context.renamedNode = newInput;
+  a.run('commitEditorNodeName(renamedNode)');
+  assert.match(confirmation, /远端剪辑/);
+  assert.equal(newInput.value, '远端剪辑');
+  assert.equal(a.data().productionSteps[1].name, '远端剪辑');
+  a.context.document.activeElement = null;
+  newInput.value = '确认采用本机名称';
+  a.run('commitEditorNodeName(renamedNode)');
+  assert.equal(a.data().productionSteps[1].name, newInput.value);
+  assert.equal(a.data().productionSteps[2].name, '拍摄');
+});
+
+test('远端删除正在输入的节点时，未提交的名称进入可恢复同步草稿', async () => {
+  const a = app(), base = { ...a.data(), _version: 1 };
+  a.context.fetch = async () => reply({ topics: [base] });
+  await a.run('loadData()');
+  a.context.document.activeElement = {
+    dataset: { nodeTopic:'test', nodeName:'acopy', nodeBaseline:'ACO' }, value:'尚未提交的名称'
+  };
+  a.context.fetch = async () => reply({ topics: [{ ...base, _version: 2,
+    productionSteps: base.productionSteps.filter(step => step.key !== 'acopy') }] });
+  await a.run("_sseSource = {}; refreshSyncedTopics(_sseSource, { id:'test' })");
+  assert.equal(a.run('_topicConflicts.size'), 1);
+  assert.equal(a.data().productionSteps.find(step => step.key === 'acopy').name, '尚未提交的名称');
+  assert.match(a.run('JSON.stringify(_browserDraftStore.current()?.payload.topics)'), /尚未提交的名称/);
+});
+
 test('409 后使用最新版本重试独立变更，其他设备的备注和多段拍摄都保留', async () => {
   const a = app(), base = { ...a.data(), _version: 1 }, writes = [];
   const server = { ...base, _version: 2, notes: {'2026-09-08': '带备用电池'} };
@@ -576,7 +661,7 @@ test('通告绑定只补空拍摄节点，不覆盖现有拍摄或其他节点',
 
 test('撤销日期修改保留随后更改的节点名称和完成状态', () => {
   const a = app();
-  a.run("delayStep('test',2,1); updateStepName('test',2,'剪辑初版'); toggleStep('test',2); undoSchedule('test')");
+  a.run("delayStep('test',2,1); updateStepName('test','acopy','剪辑初版'); toggleStep('test',2); undoSchedule('test')");
   assert.equal(a.data().productionSteps[2].name, '剪辑初版');
   assert.equal(a.data().productionSteps[2].done, true);
   assert.equal(a.data().productionSteps[2].startDate, '2026-09-09');
@@ -589,6 +674,78 @@ test('TML 识别已存在的自定义工序，保留原节点与其他日期', (
   a.run('parseTml(); applyTml()');
   assert.equal(a.data().productionSteps.find(s=>s.key==='custom_review').startDate, '2026-09-21');
   assert.deepEqual(a.data().productionSteps.filter(s=>s.key!=='custom_review'), before.productionSteps.filter(s=>s.key!=='custom_review'));
+});
+
+test('TML 复制和导出用节点标识区分同名节点，节点改名或移动顺序后仍对应原节点', () => {
+  const a = app();
+  a.run(`const fixture = appState.topics[0];
+    fixture.productionSteps[0].name = fixture.productionSteps[3].name = '客户确认';
+    fixture.productionSteps[2].name = '2026-12-05';
+    exportTml('test')`);
+  const exported = a.element('tml-input').value;
+  let copied;
+  a.context.navigator.clipboard = {writeText: async text => { copied = text; }};
+  a.run("copyTml('test')");
+  for (const text of [exported, copied]) {
+    assert.match(text, /客户确认 2026-09-01 ~ 2026-09-02(?: ✓)? \[节点:script\]/);
+    assert.match(text, /客户确认 2026-09-12 \[节点:custom_review\]/);
+  }
+  a.run("openTmlModal('test')");
+  a.element('tml-input').value = exported;
+  a.run('parseTml()');
+  assert.equal(a.run('tmlParsed.steps.acopy.startDate'), '2026-09-09');
+  assert.match(a.element('tml-preview').innerHTML, /客户确认（第 1 个节点）/);
+  assert.match(a.element('tml-preview').innerHTML, /客户确认（第 4 个节点）/);
+  a.run('applyTml()');
+  assert.equal(a.data().productionSteps.find(step => step.key === 'script').startDate, '2026-09-01');
+  assert.equal(a.data().productionSteps.find(step => step.key === 'custom_review').startDate, '2026-09-12');
+
+  a.run(`fixture.productionSteps.reverse();
+    fixture.productionSteps.find(step => step.key === 'script').name = '客户确认脚本';
+    openTmlModal('test')`);
+  a.element('tml-input').value = copied.replace('2026-09-12 [节点:custom_review]', '2026-10-12 [节点:custom_review]');
+  a.run('parseTml(); applyTml()');
+  assert.equal(a.data().productionSteps.find(step => step.key === 'script').startDate, '2026-09-01');
+  assert.equal(a.data().productionSteps.find(step => step.key === 'custom_review').startDate, '2026-10-12');
+});
+
+test('旧 TML 遇到同名节点时明确提示并跳过，其他日期和备注照常应用', () => {
+  const a = app();
+  a.run("appState.topics[0].productionSteps[0].name = appState.topics[0].productionSteps[3].name = '客户确认'; openTmlModal('test')");
+  const before = a.data();
+  a.element('tml-input').value = '客户确认 10.1\n客户确认 10.3\nACO 10.4\n10.5 备用样品';
+  a.run('parseTml()');
+  const preview = a.element('tml-preview').innerHTML;
+  assert.match(preview, /匹配到多个节点[，]已跳过/);
+  assert.doesNotMatch(preview, /tmlParsed.steps\['script'\]|tmlParsed.steps\['custom_review'\]/);
+  a.run('applyTml()');
+  assert.deepEqual(a.data().productionSteps[0], before.productionSteps[0]);
+  assert.deepEqual(a.data().productionSteps[3], before.productionSteps[3]);
+  assert.equal(a.data().productionSteps[2].startDate, '2026-10-04');
+  assert.deepEqual(a.data().notes, {'2026-10-05':'备用样品'});
+});
+
+test('跨项目 TML 在标识不同时按唯一名称匹配，冲突日期跳过且备注中的标识按文字保留', () => {
+  const a = app();
+  a.run("openTmlModal('test')");
+  a.element('tml-input').value = [
+    '审片 2026-10-08 [节点:custom_other_project]',
+    'ACO 2026-10-10 [节点:custom_first_aco]',
+    'ACO 2026-10-12 [节点:custom_second_aco]',
+    '素材脚本 2026-10-13 [节点:custom_unmapped]',
+    '发布 2026-11-11 [节点:!!]',
+    '--- 备注 ---',
+    '2026-10-08  交接备注 2026-11-01 [节点:script]'
+  ].join('\n');
+  a.run('parseTml()');
+  assert.match(a.element('tml-preview').innerHTML, /同一节点日期不同/);
+  assert.match(a.element('tml-preview').innerHTML, /节点标识无效/);
+  a.run('applyTml()');
+  assert.equal(a.data().productionSteps[3].startDate, '2026-10-08');
+  assert.equal(a.data().productionSteps[2].startDate, '2026-09-09');
+  assert.equal(a.data().productionSteps[0].startDate, '2026-09-01');
+  assert.equal(a.data().publishDate, '2026-09-20');
+  assert.deepEqual(a.data().notes, {'2026-10-08':'交接备注 2026-11-01 [节点:script]','2026-10-13':'素材脚本'});
 });
 
 test('导出和复制的 TML 可导回跨年和多段拍摄，备注只输出一次并保留换行与重复文字', () => {

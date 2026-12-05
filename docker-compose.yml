@@ -1,10 +1,10 @@
 services:
   pocket-os:
-    image: sexyfeifan/pocket-os:latest
+    image: sexyfeifan/pocket-os:1.9.26
     environment:
       POCKET_OS_PASSWORD: ${POCKET_OS_PASSWORD:-}
       POCKET_OS_VIEW_PASSWORD: ${POCKET_OS_VIEW_PASSWORD:-}
-      POCKET_OS_PUBLIC_VIEW: "${POCKET_OS_PUBLIC_VIEW:-false}"
+      POCKET_OS_PUBLIC_VIEW: "${POCKET_OS_PUBLIC_VIEW:-true}"
       POCKET_OS_API_RATE_LIMIT: "${POCKET_OS_API_RATE_LIMIT:-240}"
     ports:
       - "8080:8080"

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Pocket OS Agent Import API",
-    "version": "1.9.22",
+    "version": "1.9.26",
     "description": "单向飞书导入。Bearer Token 仅允许提交待确认草稿，不能调用管理接口；由用户在 Pocket OS 选择绑定/新建并确认。需先配置 POCKET_OS_PASSWORD，管理页面生成独立凭证。"
   },
   "servers": [
@@ -396,7 +396,7 @@
       "post": {
         "operationId": "validatePocketImport",
         "summary": "校验导入数据和来源映射（dry-run）",
-        "description": "校验字段、来源 ID 和已确认的模板字段映射。仅返回校验结果。错误提示可以用于修正请求，校验通过后的 normalizedPayload 可以直接提交。",
+        "description": "校验来源 ID 与已确认的模板字段和节点映射。仅返回校验结果。错误提示可以用于修正请求，校验通过后的 normalizedPayload 可以直接提交。",
         "requestBody": {
           "required": true,
           "content": {

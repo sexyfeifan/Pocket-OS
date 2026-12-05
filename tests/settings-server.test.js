@@ -11,10 +11,11 @@ const path = require('node:path');
 
 let dir, child, base;
 const testKey = 'pk_example_old_credential';
+const adminPassword = 'settings-test-admin';
 function request(route, body, headers = {}) {
   return fetch(base + route, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
+    headers: { Authorization:'Basic ' + Buffer.from('editor:' + adminPassword).toString('base64'), 'Content-Type': 'application/json', ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) })
   });
 }
@@ -31,7 +32,7 @@ test.before(async () => {
   child = spawn(process.execPath, ['server.js'], {
     cwd: path.resolve(__dirname, '..'), stdio: 'ignore', env: {
       ...process.env, PORT: String(port), POCKET_OS_DATA_DIR: dir,
-      POCKET_OS_PASSWORD: '', POCKET_OS_VIEW_PASSWORD: ''
+      POCKET_OS_PASSWORD: adminPassword, POCKET_OS_VIEW_PASSWORD: ''
     }
   });
   for (let attempt = 0; attempt < 120; attempt++) {

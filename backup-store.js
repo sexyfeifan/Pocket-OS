@@ -166,15 +166,31 @@ function settingsForRestore(value) {
   return settings;
 }
 
+function parseRecord(json) {
+  const data = JSON.parse(json);
+  if (!isRecord(data)) throw new Error('应为 JSON 对象');
+  return data;
+}
+
 async function readJson(file, label, optional = false) {
   try {
-    const data = JSON.parse(await fs.readFile(file, 'utf-8'));
-    if (!isRecord(data)) throw new Error('应为 JSON 对象');
-    return data;
+    return parseRecord(await fs.readFile(file, 'utf-8'));
   } catch (error) {
     if (optional && error.code === 'ENOENT') return null;
     throw new Error(label + '读取失败（' + path.basename(file) + '）', { cause: error });
   }
+}
+
+async function readStateFile(file) {
+  let bytes;
+  try { bytes = await fs.readFile(file); }
+  catch (error) {
+    if (error.code === 'ENOENT') return { bytes: null, state: null };
+    throw new Error('应用设置读取失败（' + path.basename(file) + '）', { cause: error });
+  }
+  let state = null;
+  try { state = parseRecord(bytes.toString('utf8')); } catch {}
+  return { bytes, state };
 }
 
 async function readTopicDirectory(directory) {
@@ -231,8 +247,9 @@ class BackupStore {
     if (await exists(dirs.previous)) {
       // Restore settings before exchanging the directories so a second interruption is retryable.
       if (pending.hadState) {
-        const prior = await readJson(dirs.previousState, '恢复前设置');
-        await this.atomicWrite(this.state, prior);
+        const rollback = path.join(dirs.root, 'rollback-app-state.tmp');
+        await fs.writeFile(rollback, await fs.readFile(dirs.previousState), { mode: 0o600, flush: true });
+        await fs.rename(rollback, this.state);
       } else {
         await fs.rm(this.state, { force: true });
       }
@@ -256,18 +273,20 @@ class BackupStore {
     }
   }
 
-  async replace(topics, nextState, previousState) {
+  async replace(buildReplacement) {
     await this.recover();
+    const { bytes, state } = await readStateFile(this.state);
+    const { topics, state: nextState } = buildReplacement(state);
     const id = randomUUID(), dirs = this.workspace(id);
     const previousSnapshot = await readJson(this.lastSnapshot, '恢复快照记录', true);
-    const journal = { id, previousId: previousSnapshot?.id, hadState: previousState !== null };
+    const journal = { id, previousId: previousSnapshot?.id, hadState: bytes !== null };
     await fs.mkdir(dirs.root, { mode: 0o700 });
     try {
       await fs.mkdir(dirs.staged);
       for (const topic of topics) {
         await fs.writeFile(path.join(dirs.staged, topic.id + '.json'), JSON.stringify(topic, null, 2), { flag: 'wx', flush: true });
       }
-      if (previousState) await this.atomicWrite(dirs.previousState, previousState);
+      if (bytes !== null) await fs.writeFile(dirs.previousState, bytes, { mode: 0o600, flush: true });
       await this.atomicWrite(this.journal, journal);
       await fs.rename(this.topics, dirs.previous);
       await fs.rename(dirs.staged, this.topics);
@@ -285,6 +304,7 @@ class BackupStore {
       // Replacement is already committed. Startup can clear any stale journal.
       console.error('恢复已提交，清理暂存失败：', error.message);
     }
+    return { state: nextState, previousSettingsDamaged: bytes !== null && state === null };
   }
 
   async finishCommit({ previousId, id }) {
@@ -298,11 +318,11 @@ class BackupStore {
     const marker = await readJson(this.lastSnapshot, '恢复快照记录', true);
     if (!marker) return null;
     const dirs = this.workspace(marker.id);
-    const [state, topics] = await Promise.all([
-      readJson(dirs.previousState, '恢复前设置', true),
+    const [{ bytes, state }, topics] = await Promise.all([
+      readStateFile(dirs.previousState),
       readTopicDirectory(dirs.previous)
     ]);
-    return { state, topics, createdAt: marker.createdAt };
+    return { state, topics, createdAt: marker.createdAt, settingsUnavailable: bytes !== null && state === null };
   }
 }
 

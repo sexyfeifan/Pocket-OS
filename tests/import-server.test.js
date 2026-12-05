@@ -16,7 +16,7 @@ async function json(res, status=200) { const text = await res.text(); assert.equ
 async function start(protectedMode=true) {
   child = spawn(process.execPath,['server.js'],{cwd:path.resolve(__dirname,'..'),
     env:{...process.env,PORT:String(port),POCKET_OS_DATA_DIR:dir,POCKET_OS_PASSWORD:protectedMode?'import-test-editor':'',POCKET_OS_VIEW_PASSWORD:protectedMode?'import-test-viewer':''},stdio:'ignore'});
-  for(let i=0;i<120;i++) { try { if((await call('/api/system')).ok)return; } catch {} await new Promise(r=>setTimeout(r,30)); }
+  for(let i=0;i<120;i++) { try { if((await call(protectedMode?'/api/system':'/')).ok)return; } catch {} await new Promise(r=>setTimeout(r,30)); }
   throw new Error('isolated server did not start');
 }
 async function stop() { if(child?.exitCode === null) { const done = new Promise(r=>child.once('exit',r)); child.kill(); await done; } }
@@ -102,6 +102,44 @@ test('填报字段缺少 ID 或违反已确认映射时，预检和提交返回�
   const reviewed = await preview(candidate);
   assert.deepEqual(reviewed.fieldIssues.map(issue => issue.key), ['projectCode']);
   assert(!reviewed.rows.some(row => row.id === 'field:projectCode'));
+});
+
+test('已确认的节点映射挡住错误日期，仍可使用独立核对过的发布时间字段', async () => {
+  const p = fixture('node-validation');
+  p.source.templateId = 'node_validation';
+  p.fields.publishDate = '2026-01-21';
+  const endpoint = agentBase + '/imports';
+  const send = (body, validate = false) => call(endpoint + (validate ? '/validate' : ''), {
+    method:'POST', role:'agent', key:crypto.randomUUID(), body
+  });
+  const item = await json(await send(p), 201);
+  assert.equal(item.reviewPath, '/admin?import=' + item.id);
+  const oldPreview = await preview(item);
+  const mapping = { 'step:shoot':'confirmed_shoot', 'step:publish':'confirmed_publish', 'field:publishDate':'field_publish' };
+  assert.equal((await call(adminBase + '/mappings', { method:'POST', body:{ ...p.source, mapping } })).status, 200);
+
+  const rejected = await json(await send(p, true));
+  assert.equal(rejected.valid, false);
+  assert.match(rejected.error, /拍摄的来源节点 ID.*confirmed_shoot/);
+  assert.match(rejected.error, /发布的来源节点 ID.*confirmed_publish/);
+  assert.equal((await send(p)).status, 400);
+  const applyPath = adminBase + '/imports/' + item.id + '/apply';
+  assert.equal((await call(applyPath, { method:'POST', body:{ previewId:oldPreview.previewId, selected:['step:shoot'] } })).status, 409);
+  const filtered = await preview(item);
+  assert.deepEqual(filtered.fieldIssues.map(issue => issue.key), ['publish', 'shoot']);
+  assert(!filtered.rows.some(row => row.id === 'step:shoot'));
+  const publish = filtered.rows.find(row => row.id === 'step:publish');
+  assert.deepEqual(publish.incoming, [{ start:'2026-01-21', end:'2026-01-21' }]);
+  assert.equal(publish.options, undefined);
+  assert.equal((await call(applyPath, { method:'POST', body:{ previewId:filtered.previewId, selected:['step:shoot'] } })).status, 400);
+  const saved = await topic((await apply(item, filtered, ['step:publish'])).topicId);
+  assert.equal(saved.publishDate, '2026-01-21');
+  assert(saved.productionSteps.find(node => node.key === 'shoot').cleared);
+  assert(!saved.feishuBinding.nodeStates.some(node => ['publish', 'shoot'].includes(node.key)));
+
+  for (const node of p.nodes) node.sourceNodeId = mapping['step:' + node.key] || node.sourceNodeId;
+  assert.equal((await json(await send(p, true))).valid, true);
+  assert.equal((await send(p)).status, 201);
 });
 
 test('旧候选缺少来源 ID 时仍可使用可靠字段和日期，也可重复提交同一请求', async () => {
@@ -339,11 +377,11 @@ test('凭证轮换撤销旧权限，新凭证不能读取旧凭证的请求；�
 });
 test('没有管理密码时所有 Agent 及导入写入禁用，不能意外继承匿名管理权限',async()=>{
   await stop();await start(false);
-  assert.equal((await json(await call(adminBase+'/config',{role:null}))).enabled,false);
-  assert.equal((await call(adminBase+'/token',{method:'POST',body:{},role:null})).status,403);
-  assert.equal((await call(adminBase+'/mappings',{role:null})).status,403);
-  assert.equal((await call(adminBase+'/mappings',{method:'POST',body:{},role:null})).status,403);
-  assert.equal((await call(adminBase+'/imports/batch-dismiss',{method:'POST',body:{},role:null})).status,403);
+  assert.equal((await call(adminBase+'/config',{role:null})).status,503);
+  assert.equal((await call(adminBase+'/token',{method:'POST',body:{},role:null})).status,503);
+  assert.equal((await call(adminBase+'/mappings',{role:null})).status,503);
+  assert.equal((await call(adminBase+'/mappings',{method:'POST',body:{},role:null})).status,503);
+  assert.equal((await call(adminBase+'/imports/batch-dismiss',{method:'POST',body:{},role:null})).status,503);
   assert.equal((await call(agentBase+'/imports',{method:'POST',role:'agent',key:'no-password',body:fixture()})).status,403);
   assert.equal((await call('/api/data',{role:'agent'})).status,403);
   assert.equal((await call('/api/data',{role:null,headers:{Authorization:'bearer '+token}})).status,403);

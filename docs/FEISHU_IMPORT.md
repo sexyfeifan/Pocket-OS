@@ -50,7 +50,7 @@
 | `publishDate` | 发布时间字段对应的日期，可为 `null` |
 | `nodes` | `outline`、`script`、`shoot`、`acopy`、`bcopy`、`publish` 的计划日期段与来源状态 |
 
-每个已提交字段须在 `fieldKeys` 中提供真实来源字段 ID（项目名称可省略 ID，按系统字段 `name` 处理）。节点提供真实 `sourceNodeId` 和 `sourceName`。ID 用字符串传递。管理员已保存映射的字段必须提交匹配的 ID。可分别配置发布时间字段与发布节点的 ID。旧候选若缺少 ID 或与当前映射不一致，预览会提示让 Agent 重交对应字段，其他可核对的内容仍可确认。
+每个已提交字段须在 `fieldKeys` 中提供真实来源字段 ID（项目名称可省略 ID，按系统字段 `name` 处理）。节点提供真实 `sourceNodeId` 和 `sourceName`。ID 用字符串传递。字段和节点都须符合管理员已确认的映射。发布时间字段与发布节点独立校验。旧候选若缺少字段 ID 或来源与当前映射不一致，预览会标出相关字段或节点，供 Agent 核对后重交；其他内容仍可确认。
 
 时间戳先按来源排期的业务时区转换为 `YYYY-MM-DD`，不要直接截取 UTC 日期。新建 Pocket 项目默认 `Asia/Shanghai`、按日期自动推进；绑定已有项目保留原时区与推进模式。计划结束只按完整结束日计算，不等同于人工验收。
 
@@ -72,7 +72,7 @@
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /api/agent/v1/schema` | 获取 OpenAPI 3.1 规范 |
-| `POST /api/agent/v1/imports/validate` | 预检数据和对应模板的字段映射 |
+| `POST /api/agent/v1/imports/validate` | 预检数据和对应模板的字段及节点映射 |
 | `POST /api/agent/v1/imports` | 提交一条候选，必须携带 `Idempotency-Key` |
 | `GET /api/agent/v1/imports/{id}` | 查询当前凭证提交的记录与处理结果 |
 | `GET /api/agent/v1/mappings` | 查询已由用户确认的模板映射；参数为 `host`、`projectKey`、`workItemType`、`templateId` |

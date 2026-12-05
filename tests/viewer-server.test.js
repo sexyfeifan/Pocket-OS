@@ -18,7 +18,7 @@ async function startServer({ editorPassword, viewerPassword, publicView }) {
     },
     stdio: 'ignore'
   });
-  for(let i=0;i<100;i++){try{if((await request('/api/system','editor')).ok)return;}catch{}await new Promise(r=>setTimeout(r,40));}throw new Error('server did not start');
+  for(let i=0;i<100;i++){try{if((await request(editorPassword?'/api/system':'/','editor')).ok)return;}catch{}await new Promise(r=>setTimeout(r,40));}throw new Error('server did not start');
 }
 async function stopServer() {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -138,33 +138,54 @@ test('日历下载保留全天日期和分段，查看导出只包含制作节�
   assert.equal((await request('/api/view/calendar.ics?from=2027-01-01&to=2027-01-02')).status, 404);
 });
 
-test('设置管理密码后看板默认需要登录，显式公开仅开放看板资源', async () => {
+test('关闭公开看板仍可保护首页，默认首页只读，编辑始终需要登录', async () => {
   await stopServer();
-  await startServer({ editorPassword: 'test-editor-only', viewerPassword: '', publicView: '' });
+  await startServer({ editorPassword: 'test-editor-only', viewerPassword: '', publicView: 'false' });
   let status = await (await request('/api/access', 'editor')).json();
   assert.deepEqual(status, { protected: true, viewerEnabled: false, publicView: false });
   const path = '/api/view/calendar.ics?from=2026-12-30&to=2027-01-03';
-  for (const route of ['/view', '/canbox', '/api/view/data', '/api/view/events', path]) {
+  for (const route of ['/', '/view', '/canbox', '/api/view/data', '/api/view/events', path]) {
     assert.equal((await fetch(base + route)).status, 401, route);
   }
   assert.equal((await request('/view', 'editor')).status, 200);
 
   await stopServer();
-  await startServer({ editorPassword: 'test-editor-only', viewerPassword: '', publicView: 'true' });
+  await startServer({ editorPassword: 'test-editor-only', viewerPassword: '' });
   status = await (await request('/api/access', 'editor')).json();
   assert.deepEqual(status, { protected: true, viewerEnabled: false, publicView: true });
-  for (const route of ['/view', '/canbox', '/api/view/data', '/icons/douyin-64.png', path]) {
+  for (const route of ['/', '/view', '/canbox', '/api/view/data', '/icons/douyin-64.png', path]) {
     assert.equal((await fetch(base + route)).status, 200, route);
   }
+  const home = await (await fetch(base + '/')).text();
+  assert.match(home, /<title>Pocket OS · 只读看板<\/title>/);
+  assert.match(home, /href="\/admin">登录编辑/);
+  const locked = await fetch(base + '/admin');
+  assert.equal(locked.status, 401);
+  assert.match(locked.headers.get('www-authenticate'), /^Basic /);
+  const admin = await request('/admin', 'editor');
+  assert.equal(admin.status, 200);
+  assert.match(await admin.text(), /id="edit-card-content"/);
+  const oldDraftId = 'fi_' + 'a'.repeat(40);
+  const oldReview = await fetch(base + '/?import=' + oldDraftId, { redirect: 'manual' });
+  assert.equal(oldReview.status, 302);
+  assert.equal(oldReview.headers.get('location'), '/admin?import=' + oldDraftId);
+  assert.equal((await fetch(base + '/?import=' + oldDraftId)).status, 401);
   assert.equal((await fetch(base + '/api/calendar.ics')).status, 401);
   assert.equal((await fetch(base + '/api/calendar/events')).status, 401);
   assert.equal((await fetch(base + '/api/data')).status, 401);
   assert.equal((await fetch(base + '/api/data', { method: 'POST' })).status, 401);
+  const topic = { id:'public-auth-check', title:'登录后创建', productionSteps:[] };
+  const editPath = '/api/topic/' + topic.id;
+  assert.equal((await fetch(base + editPath, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(topic) })).status, 401);
+  assert.equal((await request(editPath, 'editor', 'POST', topic)).status, 200);
+  assert((await (await fetch(base + '/api/view/data')).json()).topics.some(item => item.id === topic.id));
 
   await stopServer();
   await startServer({ editorPassword: '', viewerPassword: '', publicView: '' });
   assert.equal((await fetch(base + '/')).status, 200);
   assert.equal((await fetch(base + '/view')).status, 200);
   assert.equal((await fetch(base + path)).status, 200);
-  assert.equal((await fetch(base + '/api/calendar/events')).status, 200);
+  assert.equal((await fetch(base + '/admin')).status, 503);
+  assert.equal((await fetch(base + '/api/calendar/events')).status, 503);
+  assert.equal((await request(editPath, 'editor', 'POST', topic)).status, 503);
 });

@@ -6,6 +6,8 @@
   let prefs = {}; try { prefs = JSON.parse(localStorage.getItem('pocket-view-prefs') || '{}'); } catch {}
   let view = ['overview','cards','calendar','panorama'].includes(prefs.view) ? prefs.view : 'overview';
   let anchor = today(), topics = [], loaded = false, loading = false, queued = false, lastGood = '', live = false, source, detail = null;
+  let dayShown = anchor, datesShown = '', topicSnapshot = '';
+  let readFailures = 0, readRetry = null;
   const dateText = ranges => W.rangeText(ranges).replaceAll(`${today().slice(0,4)}-`, '');
   ['search','phase','category','calendar-mode','zoom'].forEach(id => { if (prefs[id] != null) $(id).value = prefs[id]; });
   if (prefs.timelineRevision !== 198) $('zoom').value = '14';
@@ -199,21 +201,70 @@
     mountTimelines($('detail-content'));
     $('detail').scrollTop=y;
   }
-  function status(failed=false) {
+  function status(failed = readFailures > 0) {
     $('connection').textContent=failed ? (lastGood?`连接失败 · 当前为 ${lastGood} 的旧数据`:'连接失败，请刷新或检查访问密码') : `${live?'实时同步':'已读取 · 定时刷新'}${lastGood?' · '+lastGood:''}`;
     $('connection').classList.toggle('stale',failed);
   }
-  async function load() {
+
+  function refreshDisplayedDay(force = false) {
+    const current = today();
+    if (current !== dayShown && anchor === dayShown) anchor = current;
+    dayShown = current;
+    const zones = new Set(topics.map(topic => W.zone(topic)));
+    const dates = [current, ...[...zones].sort().map(timeZone => W.day({ timeZone }))].join('/');
+    if (force || dates !== datesShown) {
+      datesShown = dates;
+      render();
+    }
+  }
+
+  function clearReadRetry() {
+    if (readRetry !== null) clearTimeout(readRetry);
+    readRetry = null;
+  }
+  async function load(force = false) {
+    if (document.hidden) return;
+    if (force) clearReadRetry();
+    if (readRetry !== null) return;
     if(loading){queued=true;return;}loading=true;
+    let retryAfter = 0;
     try {
-      const res=await fetch('/api/view/data',{cache:'no-store'});if(!res.ok)throw new Error('read failed');
+      const res=await fetch('/api/view/data',{cache:'no-store'});
+      if (!res.ok) {
+        retryAfter = Number(res.headers.get('Retry-After')) * 1000;
+        throw new Error('read failed');
+      }
       const data=await res.json(); if(!Array.isArray(data.topics))throw new Error('bad data');
-      W.setClock(data.serverTime||data.fetchedAt);if(!loaded)anchor=today();topics=data.topics;loaded=true;lastGood=new Date().toLocaleTimeString('zh-CN');
-      const category=$('category').value || prefs.category || '';
-      $('category').innerHTML='<option value="">全部分类</option>'+[...new Set(topics.map(t=>t.category))].sort().map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
-      $('category').value=category;$('version').textContent='v'+data.version;status();render();
-    } catch {status(true);if(!loaded)render();}
-    finally {loading=false;if(queued){queued=false;load();}}
+      W.setClock(data.serverTime||data.fetchedAt);
+      if (!loaded) anchor = today();
+      readFailures = 0;
+      lastGood = new Date().toLocaleTimeString('zh-CN');
+      $('version').textContent = 'v' + data.version;
+      const snapshot = JSON.stringify(data.topics);
+      const changed = topicSnapshot !== snapshot;
+      loaded = true;
+      if (changed) {
+        topicSnapshot = snapshot;
+        topics = data.topics;
+        const category = $('category').value || prefs.category || '';
+        $('category').innerHTML = '<option value="">全部分类</option>' + [...new Set(topics.map(t => t.category))].sort()
+          .map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+        $('category').value = category;
+      }
+      status();
+      refreshDisplayedDay(changed);
+    } catch {
+      readFailures++;
+      status();
+      if (!loaded) refreshDisplayedDay();
+      if (!document.hidden) {
+        const delay = Math.max(retryAfter || 0, Math.min(30000, 1000 * 2 ** Math.min(readFailures, 5)));
+        readRetry = setTimeout(() => { readRetry = null; load(); }, delay);
+      }
+    } finally {
+      loading = false;
+      if (queued) { queued = false; load(); }
+    }
   }
   document.addEventListener('click',e=>{
     const target=e.target.closest('button');if(!target)return;
@@ -226,19 +277,56 @@
   $('detail').addEventListener('close',()=>detail=null);
   ['search','phase','category','completed','calendar-mode','zoom'].forEach(id=>$(id).addEventListener(id==='search'?'input':'change',()=>{savePrefs();render();}));
   $('reset').onclick=()=>{['search','phase','category'].forEach(id=>$(id).value='');$('completed').checked=false;savePrefs();render();};
-  $('refresh').onclick=load;
+  $('refresh').onclick=()=>load(true);
   $('today').onclick=()=>{anchor=today();if(view==='panorama'){const root=$('content').querySelector('[data-timeline-key]');if(root)jumpTimeline(root,'today');return;}render();const agenda=document.querySelector('[data-agenda-date="'+today()+'"]');if(agenda)agenda.scrollIntoView({block:'start',behavior:'smooth'});else{const day=document.querySelector('.day.today');if(day)day.scrollIntoView({block:'nearest',inline:'center',behavior:'smooth'});}};
   function shift(dir){if(view==='panorama'){const root=$('content').querySelector('[data-timeline-key]');if(root){const state=timelineState(root);state.date=T.add(state.date,dir*Number($('zoom').value));drawTimeline(root);}return;}if(view==='calendar' && $('calendar-mode').value==='month'){const d=new Date(anchor.slice(0,8)+'01T12:00:00');d.setMonth(d.getMonth()+dir);anchor=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-01`;}else anchor=S.addDays(anchor,dir*(view==='panorama'?Number($('zoom').value):7));render();}
   $('prev').onclick=()=>shift(-1);$('next').onclick=()=>shift(1);
   $('fullscreen').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{$('fullscreen').textContent='当前浏览器不支持全屏';}};
-  function connect(){if(source)source.close();source=new EventSource('/api/view/events');source.addEventListener('connected',()=>{live=true;load();});source.addEventListener('changed',load);source.onerror=()=>{live=false;status(true);};}
-  // 每两小时自动刷新一次（7200000毫秒）
-  let timer=setInterval(()=>{if(!document.hidden)load();},7200000);
-  document.addEventListener('visibilitychange',()=>{if(document.hidden){source?.close();source=null;live=false;}else{load();connect();}});
-  window.addEventListener('pagehide',()=>{clearInterval(timer);source?.close();});
-  window.addEventListener('pageshow',e=>{if(e.persisted){timer=setInterval(()=>{if(!document.hidden)load();},7200000);load();connect();}});
+  function disconnect() {
+    source?.close();
+    source = null;
+    live = false;
+  }
+  function connect() {
+    disconnect();
+    if (typeof EventSource === 'undefined') return;
+    const stream = new EventSource('/api/view/events');
+    source = stream;
+    stream.addEventListener('connected', () => { if (source === stream) { live = true; load(); } });
+    stream.addEventListener('changed', () => { if (source === stream) load(); });
+    stream.onerror = () => { if (source === stream) { live = false; status(); } };
+  }
+  let dataTimer, dateTimer;
+  function startTimers() {
+    dataTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (!source || source.readyState === EventSource.CLOSED) connect();
+      load();
+    }, 60000);
+    dateTimer = setInterval(() => {
+      if (!document.hidden) refreshDisplayedDay();
+    }, 15000);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { disconnect(); clearReadRetry(); return; }
+    refreshDisplayedDay();
+    load();
+    connect();
+  });
+  window.addEventListener('pagehide', () => {
+    clearInterval(dataTimer);
+    clearInterval(dateTimer);
+    clearReadRetry();
+    disconnect();
+  });
+  window.addEventListener('pageshow', event => {
+    if (!event.persisted) return;
+    startTimers();
+    if (!document.hidden) { refreshDisplayedDay(); load(); connect(); }
+  });
   let resizeFrame;window.addEventListener('resize',()=>{cancelAnimationFrame(resizeFrame);resizeFrame=requestAnimationFrame(()=>{document.querySelectorAll('[data-timeline-key]').forEach(root=>{if(root.clientWidth)drawTimeline(root);});});});
 
   PocketCalendarDownload.bind($('sync-dialog'), $('sync-calendar'), '/api/view/calendar.ics');
-  load();connect();
+  startTimers();
+  if (!document.hidden) { load(); connect(); }
 })();
